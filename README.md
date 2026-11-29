@@ -22,6 +22,7 @@
 - [Asynchronous features](#asynchronous-features)
 - [An awaited predicate](#an-awaited-predicate)
 - [Internal calls are not contracted](#an-internal-call-runs-none-of-the-callees-contracts)
+- [The closure of an invocation](#the-closure-of-an-invocation)
 - [Invariants](#invariants)
 - [Demands](#demands)
 - [Ensures](#ensures)
@@ -332,6 +333,10 @@ $$\{P\}\; C\; \{Q\}$$
 
 This is why there is no need to police what a body does to itself. If a body leaves the object in an invalid state, `@invariant` rejects it on exit. If it produces the wrong result, `@ensures` rejects it. Attempting to enforce correctness *inside* $C$ as well would mean the same guarantee twice, at the cost of forbidding legitimate intermediate states.
 
+$C$ is the whole invocation, not only the statements written in it: an internal call to another feature of the same instance is part of $C$, so the callee's $P$ and $Q$ are not asserted and nothing may be assumed of its result. The caller's own $Q$ and the invariant both bracket $C$ end to end, so both observe whatever an internal call did to the instance.
+
+A verifier composes across a call inside $C$ by inlining the callee's triple, which leaves the author two obligations: establish the callee's $P$, then assume its $Q$. A runtime check discharges neither. It has no call site to inspect, because a body holds the raw target and an internal call is a direct function call with no trap, and it cannot test that the caller's $P$ implies the callee's. Both obligations therefore remain the author's. [Which shape to use](#which-shape-to-use) is where a class is arranged so that the arm which runs belongs to the feature the caller invoked.
+
 ## Contract failures
 
 A failed contract throws an `AssertionError`. Its `name` is `AssertionError` regardless of how the bundle was minified, and its message names the contract, the feature, and the predicate(s) that failed:
@@ -594,7 +599,17 @@ The second line fails even though `peer` is the same object, because what decide
 
 ### Which shape to use
 
-A public feature that another public feature calls needs one of two shapes. Both are correct; they trade a redundant declaration against a longer call chain.
+The rule the two shapes below satisfy is worth stating on its own, because a class is designed around it:
+
+> Every feature a caller names must satisfy its own requirement. A requirement on a feature reached only from inside a body is not evaluated, so the verb above it has to carry it.
+
+Only the feature the caller invoked has a $P$ that runs. Its $C$ is the whole transitive closure of the invocation — every internal access and every internal call — and $P$ and $Q$ describe exactly that closure. A requirement written on a feature that only $C$ reaches is therefore written where nothing evaluates it, and the stricter it is the more it misleads: the verb it sits under admits the call on its own arm, reaches the member, and the member's narrower arm never runs. [The closure of an invocation](#the-closure-of-an-invocation) works that case through.
+
+The choice of name decides what a member can carry, and that is what makes this harder than it looks. `private` and `protected` are erased by the compiler, so the proxy wraps those methods like any other and an arm on one **is** evaluated whenever a reference reaches the proxy — `(instance as any).member` and `peer.member` both run it — while `this.member` inside a body does not. A `_`-prefixed member is refused by the decorator outright, so it can carry no contract at all; the `_` convention is also the only visibility the runtime can see, since `context.private` is true for a native `#private` member alone.
+
+So there is no member that is both internal-only and contracted. Shared work is either `_`-prefixed and unguarded, or it is a boundary that needs its own arm.
+
+A public feature that calls another therefore needs one of two shapes. Both are correct; they trade a redundant declaration against a longer call chain.
 
 **Every public verb declares its own arm.** The delegating verb declares the guard it would otherwise rely on the callee for, so the check is redundant by design:
 
@@ -608,24 +623,96 @@ class Repository extends Contracted {
 }
 ```
 
-This is the shape to reach for when a verb is cheap to describe and the precondition is short. The duplication is a property of the boundary rather than an accident, so it does not drift: a call from outside reaches `describe` and runs its arm, and the call it makes inward is the same computation it already authorised.
+This is the shape to reach for when a verb is cheap to describe and the precondition is short. The duplication is a property of the boundary rather than an accident, so it does not drift for the edge it authorises: the call it makes inward is the computation it already permitted. It is not a copy of `read`'s arm, though. Strengthening `read` later leaves `describe` admitting what `read` no longer would, so the two are reviewed together.
 
-**A public verb is a guard plus a delegation to a private core.** The guarded work lives in one place, and each public entry point guards it:
+**A public verb is a guard plus a delegation to a shared implementation method.** The guarded work lives in one place, and each public entry point guards it:
 
 ```typescript
 class Repository extends Contracted {
     @demands(({ args: [id] }) => id.length > 0)
-    read(id: string): unknown { return this.core(id); }
+    read(id: string): unknown { return this.query(id); }
 
     @demands(({ args: [id] }) => id.length > 0)
-    describe(id: string): unknown { return this.core(id); }
+    describe(id: string): unknown { return this.query(id); }
 
-    /** Not contracted: every public path to it is. */
-    core(id: string): unknown { return { id }; }
+    /** Guarded too: a caller can reach it, because its name does not start with `_`. */
+    @demands(({ args: [id] }) => id.length > 0)
+    query(id: string): unknown { return { id }; }
 }
 ```
 
-The `core` method is deliberately undecorated. It is not a boundary a caller can reach, so a contract on it would be unreachable code; the guard belongs to the verbs that are reachable.
+The `query` method carries its own arm because it is reachable: its name does not start with `_`, so `report.query(id)` is a boundary. An undecorated `query` would be an unguarded public path to exactly the work the verbs guard. A member named `_query` cannot be decorated at all — the decorator refuses the name — so it is unguarded by construction; that is the one way to keep shared work out of the contract surface.
+
+Neither shape is checked by the library. `getContractMetadata` can show that a feature **declares** an arm, but nothing at runtime observes whether that arm covers what the body reaches, because the body holds the raw target and an internal call is a direct function call with no trap to see. The closure is a review obligation on the class, and a structural test can only report declarations a class is missing.
+
+A third option removes the obligation rather than reviewing it: put the feature that carries the requirement on a collaborator instance instead of on `this`. A reference that reaches a proxy is a boundary, so the callee's own arm runs; see [the cross-instance case](#the-cross-instance-case-is-checked).
+
+### The closure of an invocation
+
+Write a requirement on each verb a caller can invoke, and give the work they share its own arm too:
+
+```typescript
+import { Contracted, demands } from '@final-hill/decorator-contracts';
+
+class Report extends Contracted {
+    public _rows = 0;
+
+    @demands(({ args: [rows] }) => rows > 0 && rows <= 100)
+    summarize(rows: number): number { return this.count(rows); }
+
+    @demands(({ args: [rows] }) => rows > 0 && rows <= 100)
+    preview(rows: number): number { return this.count(rows); }
+
+    /** Guarded, because `report.count(rows)` is a boundary like any other. */
+    @demands(({ args: [rows] }) => rows > 0)
+    count(rows: number): number { return this._rows + rows; }
+}
+```
+
+Each of the three is a verb a caller can name, so each declares what it requires. The two verbs repeat the limit because they are the entry points a caller reads; `count` states the weaker requirement it actually needs, and a call through `summarize` never evaluates it. That redundancy is the same one the first shape accepts, and it is what makes every external path guarded rather than only the paths the author had in mind.
+
+Leaving `count` undecorated is correct only if the weaker requirement is all that ever applies — the verbs' arms already permitted the work on the path they took — and it leaves `report.count(-5)` unguarded. If that must not happen, name it `_count` and accept that it cannot be decorated at all.
+
+The shape that does not hold is a narrower requirement on a member another verb reaches:
+
+```typescript
+class Report extends Contracted {
+    public _rows = 0;
+
+    @demands(({ args: [rows] }) => rows <= 100)
+    summarize(rows: number): number { return this.detail(rows); }
+
+    @demands(({ args: [rows] }) => rows <= 10)
+    detail(rows: number): number { return rows * 2; }
+}
+```
+
+`summarize(50)` is entered through the proxy and its own arm runs, and `rows <= 100` is enough to enter it. The body then reaches the raw target, where `detail` is the undecorated function. The `rows <= 10` arm is registered, is reported by `getContractMetadata`, and is skipped on every edge inside the class. It runs only when `detail` is reached through a proxy: from outside, as `report.detail(50)`, or on another instance, as `peer.detail(50)`. A limit that holds for one reference and not the other is not a limit, and a reader of the declaration has no way to see which one they were given.
+
+What brackets a body is the caller's own arm and the invariant, because both are evaluated around the invocation rather than the call. A requirement the class can state over its own state therefore belongs in the invariant, where no internal call can step around it:
+
+```typescript
+import { Contracted, demands, invariant, rescue } from '@final-hill/decorator-contracts';
+
+@invariant(({ self }) => self._pending <= self._limit)
+class Buffer extends Contracted {
+    public _limit = 10;
+    public _pending = 0;
+
+    @demands(({ args: [n] }) => n > 0)
+    @rescue(({ self }) => { self._pending = 0; })
+    write(n: number): void { this.append(n); }
+
+    /** Undecorated: the invariant bounds whatever it leaves behind. */
+    append(n: number): void { this._pending += n; }
+}
+```
+
+Two `write(6)` calls each satisfy `@demands`, and the second one passes its entry invariant — six is within the limit. The body then reaches `pending = 12`, and the exit invariant rejects it. A `@demands` of `self._pending + n <= self._limit` on `append` would have caught the same thing and would never have run. That is why a state-expressible requirement is better stated as an invariant than as a precondition on the member.
+
+The handler is not decoration. A rejected exit invariant does not undo the write: the instance is left in the state the body produced, and because every later invocation checks the invariant on entry, `write(1)` after this rejection fails at its own boundary until something repairs the state. The `@rescue` is what makes the example usable again, and it runs because an invariant failure is one of the failures a handler observes — see [what a `@rescue` observes](#what-a-rescue-observes).
+
+The remaining case is a requirement no state records, because the instance is identical either way. No contract can see one. State it in the body of the feature that performs the work — a body always runs, so a guard inside it covers every caller, which is the one check an internal call cannot skip — or put that feature on a reference that reaches a proxy, as above.
 
 ### The declaration still reads as enforcement
 
@@ -633,13 +720,9 @@ The consequence that follows from all of this is that `@demands` on a feature re
 
 A runtime warning cannot close it either. The body holds the raw target, so `this.inner(x)` is a direct function call with no trap to observe it, and making the body's `this` an observing proxy would fire on the redundant-arm shape above, which is correct code.
 
-So the rule is a review question about your class rather than something the compiler or this library can check: a feature that is only ever reached from inside the class needs its guard on the verb a caller actually invokes.
+So the rule is a review question about your class rather than something the compiler or this library can check: a member that another verb reaches needs the arm on the verb a caller actually invokes, and needs it on itself if a caller can name it too. [The closure of an invocation](#the-closure-of-an-invocation) works through what that costs when the requirement on the member is narrower than the one on the verb above it.
 
-**A `protected` or `private` member has no external path, only a peer path.** The modifier is a compile-time refinement of an ordinary public property: the emitted JavaScript carries no record of it, and a standard decorator context reports `private: false` for both (`context.private` is true only for a native `#private` member). A caller outside the class cannot name the member, and the usual access inside it is `this.member`, which runs against the raw target and starts no lifecycle.
-
-The arm is therefore reachable only through the [cross-instance case](#the-cross-instance-case-is-checked): a subclass method that reads the member on another instance, as `peer.member`, does cross a proxy and does evaluate it. When no such call exists, the declaration describes a boundary no invocation can reach.
-
-The decorator cannot refuse that declaration, because it never sees the modifier, and a check keyed on it would also refuse the public member it is indistinguishable from. The `_` prefix is the one signal the runtime does have, which is why a `_`-prefixed feature is refused outright. Write a member that only the class calls as an undecorated method, as `core` is above; the guard belongs on the public verb, and a declaration that names a member nothing can reach reads as a guarantee it does not give.
+The decorator cannot refuse a contract on a `private` or `protected` member, because it never sees the modifier; a check keyed on it would also refuse the public member it is indistinguishable from. That is why the same rule covers both names: write work that only the class calls as an undecorated `_`-prefixed member, where the decorator *can* refuse, and leave the guard on the public verb.
 
 ### Deletion
 
