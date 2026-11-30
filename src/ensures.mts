@@ -4,6 +4,7 @@ import { classNameOf } from './name.mjs';
 import { assertAwaitableFeature, assertFeatureContractTarget } from './decorator.mjs';
 import {
     failureLog, isAwaitableArm, assertAwaitableArm, assertNormalizable, assertNotWeakenable, assertViolationFactory,
+    assertUniqueArmName,
     describeArm,
     evaluateArm, evaluateArmAsync, selectViolationFactory, type ArmFailures,
     type Admissibility, type ArmOptions, type ArmSubjects, type FailureLog,
@@ -141,9 +142,14 @@ export const ensures: EnsuresDecorator = (arm, options) => (feature, ctx) => {
     assertViolationFactory('@ensures', options);
     assertNotWeakenable('@ensures', options);
 
-    // See `@demands` for why the metadata record needs an assertion here.
+    // See `@demands` for why the metadata record needs an assertion here. The arms
+    // already registered are the ones this declaration's name must not collide with.
+    const existing = ((ctx.metadata as any)?.ensures?.[ctx.name] ?? []) as RegisteredEnsures[];
+
+    assertUniqueArmName('@ensures', String(ctx.name), existing, options);
+
     const es = [
-        ...(ctx.metadata as any)?.ensures?.[ctx.name] ?? [],
+        ...existing,
         { arm, options }
     ]
 
@@ -209,6 +215,7 @@ function raiseEnsuresFailure(
         'A postcondition was not satisfied after the feature ran.',
         describeArm,
         selectViolationFactory(es),
+        es.map(entry => entry.options?.name),
     );
 }
 

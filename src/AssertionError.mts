@@ -6,6 +6,28 @@ import type { StandardSchemaV1 } from './standard-schema.mjs';
 export type ContractKind = '@invariant' | '@demands' | '@ensures';
 
 /**
+ * One failing arm of a contract, identified without reading its source text.
+ *
+ * The three fields travel together because they answer one question — *which arm
+ * was this?* — and a consumer that has to zip parallel arrays by position is
+ * back to the correlation the name exists to remove.
+ */
+export interface FailedArm {
+    /** The arm's position in the contract's composition list. */
+    index: number;
+    /**
+     * The name the arm was declared with, absent when it declared none.
+     *
+     * Unique among the arms a feature evaluates, so a handler can branch on it
+     * without matching the predicate's source text, which a build may rewrite,
+     * or the schema's description, which two providers can share.
+     */
+    name?: string;
+    /** The arm's description, the same text {@link ContractViolation.predicates} carries. */
+    predicate: string;
+}
+
+/**
  * Structured description of a failed contract.
  *
  * Attached to {@link AssertionError} so that callers — including integration
@@ -56,6 +78,21 @@ export interface ContractViolation {
     thrown?: string[];
     /** The source text of the failing arms, aligned with `failedIndices`. */
     predicates: string[];
+    /**
+     * The failing arms, each with the name it was declared under.
+     *
+     * The library populates it on every failure it raises. It is optional so that a
+     * violation a consumer assembles by hand — the docs present the shape, and an
+     * `onViolation` factory is handed one — still satisfies the type, which is what
+     * keeps this field additive.
+     *
+     * Each entry carries its `index`, so a consumer reads an arm's position from the
+     * entry rather than relying on the entry's place in this array. This is the field
+     * to branch on when a handler must tell one arm from another: `failedIndices` are
+     * positions into a composition list the handler does not receive, and
+     * `predicates` is text a build may rewrite.
+     */
+    failedArms?: FailedArm[];
     /**
      * The `issues` reported by failing schema arms, in the order they were
      * raised. Absent when the failure came only from predicate arms, so a caller

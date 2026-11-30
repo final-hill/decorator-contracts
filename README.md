@@ -17,6 +17,7 @@
 - [Iff](#iff)
 - [Contracts are Hoare triples](#contracts-are-hoare-triples)
 - [Contract failures](#contract-failures)
+- [Naming an arm in a failure](#naming-an-arm-in-a-failure)
 - [Encapsulation](#encapsulation)
 - [Inspecting and serializing](#inspecting-and-serializing)
 - [Asynchronous features](#asynchronous-features)
@@ -372,6 +373,11 @@ interface ContractViolation {
     thrownIndices?: number[]; // the failing arms that threw, in evaluation order
     thrown?: string[];       // what they threw, described, aligned with `thrownIndices`
     predicates: string[];    // source text, aligned with `failedIndices`
+    failedArms?: Array<{     // populated on every failure the library raises
+        index: number;       // the arm's position in the composition list
+        name?: string;       // absent when the arm declared none
+        predicate: string;   // the same text `predicates` carries
+    }>;
 }
 ```
 
@@ -381,6 +387,47 @@ An `AssertionError` raised by `assert()` itself has no `violation`, and supplies
 none of the fields above. An error the caller's own constructor builds is not an
 `AssertionError` at all and carries nothing the library adds — see
 [Raising your own error type](#raising-your-own-error-type).
+
+### Naming an arm in a failure
+
+`failedIndices` are positions in the contract's composition list, which a handler does not receive, and `predicates` is source text a build may rewrite. Each entry of `failedArms` carries its own `index` and `predicate`, so nothing has to be zipped by position, plus `name` when the arm declared one:
+
+```typescript
+import {
+    Contracted, demands, type ContractViolation, type DemandsSubject,
+} from '@final-hill/decorator-contracts';
+
+class PermissionDenied extends Error { override name = 'PermissionDenied'; }
+
+class Note extends Contracted {
+    protected _body = '';
+    protected _tier = 'guest';
+
+    @demands(({ self }: DemandsSubject<Note>) => self._tier === 'contributor', {
+        name: 'tier',
+        onViolation: (violation: ContractViolation) => {
+            // `failedIndices` indexes a list this handler never receives, and the
+            // source text is rewritten by a build. The name survives both.
+            const named = (violation.failedArms ?? []).map(arm => arm.name);
+
+            if (named.includes('tier')) return new PermissionDenied('not a contributor');
+
+            return new PermissionDenied('row refused');
+        },
+    })
+    read(_id: string): string { return this._body; }
+}
+```
+
+The handler is declared once, on the base feature, and still receives a subclass's failure — which is why the name has to be on the record rather than looked up from the class the handler closed over.
+
+A name is the key to branch on, and it survives a build because it is the author's string. It is also the only way to tell **schema** arms apart: two providers can describe an arm identically — `Standard Schema (vendor: acme, version: 1)` — so their text cannot.
+
+A name is **per arm**, and unique among the arms a feature evaluates, inherited ones included; a duplicate is refused where it is written. It is reported in the failure message too, as `predicate #2 'tier':`, so a reader of the message alone can tell which declaration it was.
+
+`@invariant` accepts a name as well, and there it matters most: a class-level failure has no `feature`, so the name is what distinguishes one invariant from another when a class declares several.
+
+An arm that declares no name reports `undefined` for it. Every failure the library raises carries the array; a violation you assemble by hand may omit it, which is why the field is optional.
 
 ### Naming a class in a failure
 
