@@ -234,8 +234,13 @@ describe('`demands` assertions are enabled in `checkedMode` and disabled otherwi
  * https://github.com/final-hill/decorator-contracts/issues/284
  */
 describe('Predicates are registered once, not once per instantiation', () => {
-    const predicatesOf = (Class: any, key: 'demands' | 'ensures', name: string): unknown[] =>
-        Class[Symbol.metadata][key][name] ?? [];
+    // `demands` is stored as one conjunction per class, so the effective list of arms
+    // is the groups flattened. `ensures` is a flat arm list.
+    const predicatesOf = (Class: any, key: 'demands' | 'ensures', name: string): unknown[] => {
+        const stored = Class[Symbol.metadata][key]?.[name] ?? [];
+
+        return key === 'demands' ? stored.flatMap((group: any) => group.arms) : stored;
+    };
 
     test('the predicate list does not grow with instantiation count', () => {
         class Foo extends Contracted {
@@ -267,7 +272,7 @@ describe('Predicates are registered once, not once per instantiation', () => {
         nodeAssert.strictEqual(evaluations, 1);
     });
 
-    test('stacked declarations are all retained', () => {
+    test('stacked declarations are all retained and ANDed', () => {
         class Foo extends Contracted {
             @demands(() => false)
             @demands(() => true)
@@ -275,8 +280,9 @@ describe('Predicates are registered once, not once per instantiation', () => {
         }
 
         nodeAssert.strictEqual(predicatesOf(Foo, 'demands', 'method').length, 2);
-        // demands are OR-composed, so the true one satisfies the obligation
-        nodeAssert.doesNotThrow(() => Foo.new().method());
+        // Within one class the arms are ANDed, so the false arm rejects the call
+        // even though its sibling holds.
+        nodeAssert.throws(() => Foo.new().method(), AssertionError);
     });
 
     test('a subclass still composes its predicates with the base class', () => {
@@ -356,9 +362,10 @@ describe('`demands` assertions cannot be strengthened in a subtype', () => {
 /**
  * https://github.com/final-hill/decorator-contracts/issues/332
  *
- * A predicate that throws has answered "no". It has not withdrawn the other arms,
- * because `@demands` is OR-composed: a subtype may weaken a precondition, and an
- * arm that throws must not be able to deny a call that a sibling arm permits.
+ * A predicate that throws has answered "no". It has not withdrawn the other classes,
+ * because `@demands` conjunctions are OR-ed across classes: a subtype may weaken a
+ * precondition, and an arm that throws must not be able to deny a call that a sibling
+ * class permits.
  */
 describe('A throwing predicate is a failed arm, not an abort', () => {
     class Denied extends Error {

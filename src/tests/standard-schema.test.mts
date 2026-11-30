@@ -195,18 +195,20 @@ describe('A Standard Schema can be used in place of a predicate', () => {
 });
 
 describe('Composition follows variance', () => {
-    test('@demands OR-composes a schema with a predicate', () => {
+    test('@demands AND-composes two arms in one class', () => {
         class Foo extends Contracted {
             @demands(positiveArgs)
-            @demands(({ args: [value] }: DemandsSubject<Foo, [number]>) => value === 0)
+            @demands(({ args: [value] }: DemandsSubject<Foo, [number]>) => value < 10)
             m(value: number): number { return value; }
         }
 
         const foo = Foo.new() as Foo;
 
-        nodeAssert.equal(foo.m(5), 5, 'schema arm');
-        nodeAssert.equal(foo.m(0), 0, 'predicate arm');
-        nodeAssert.throws(() => foo.m(-1), AssertionError, 'neither arm');
+        // Both clauses of one `require` assertion must hold, so a value that
+        // satisfies only one of them is refused.
+        nodeAssert.equal(foo.m(5), 5, 'positive and below ten');
+        nodeAssert.throws(() => foo.m(10), AssertionError, 'the upper-bound arm rejects ten');
+        nodeAssert.throws(() => foo.m(-1), AssertionError, 'the schema arm rejects a negative value');
     });
 
     test('@ensures AND-composes a schema with a predicate', () => {
@@ -322,18 +324,26 @@ describe('Normalization is opt-in', () => {
         nodeAssert.equal(received, 'padded', 'the first evaluated arm passed and normalized');
     });
 
-    test('a normalizing @demands arm only applies when it is the passing one', () => {
+    test('a normalizing @demands arm governs the arguments its class admits', () => {
         let received: unknown;
 
         class Foo extends Contracted {
+            // Both arms are clauses of this class's requirement, so both must
+            // hold; the schema normalizes and the predicate narrows what the class
+            // admits.
+            @demands(({ args: [value] }: DemandsSubject<Foo, [number]>) => value < 100)
             @demands(positiveArgs, { normalize: true })
-            @demands(({ args: [value] }: DemandsSubject<Foo, [number]>) => value <= 0)
             m(value: number): number { received = value; return value; }
         }
 
-        // -5 fails `positive`, so the second arm decides and nothing normalizes.
-        (Foo.new() as Foo).m(-5);
-        nodeAssert.equal(received, -5);
+        // 500 fails the upper-bound arm, so this class's conjunction rejects the
+        // call even though the schema alone would admit it.
+        nodeAssert.throws(() => (Foo.new() as Foo).m(500), AssertionError);
+
+        // 5 satisfies both arms, and the schema's normalization is what the body
+        // receives.
+        (Foo.new() as Foo).m(5);
+        nodeAssert.equal(received, 5);
     });
 
     test('more than one normalizing @ensures arm is refused at decoration time', () => {

@@ -946,13 +946,13 @@ function runGeneratorLifecycle(
         if (needsEntry) {
             needsEntry = false;
 
-            return assertDemands(target, prop, args);
+            return assertDemands(target, prop, args, enabled);
         }
 
         // A value injected with `next(value)` is an input to the step, so it is
         // the subject a precondition describes. `for...of` injects nothing, so
         // it never re-enters the precondition with `undefined`.
-        return stepArgs.length > 0 ? assertDemands(target, prop, stepArgs) : stepArgs;
+        return stepArgs.length > 0 ? assertDemands(target, prop, stepArgs, enabled) : stepArgs;
     };
 
     /**
@@ -1075,7 +1075,7 @@ function runGeneratorLifecycle(
     args = entry.args;
     retries = entry.retries;
 
-    args = assertDemands(target, prop, args);
+    args = assertDemands(target, prop, args, enabled);
     needsEntry = false;
     iterator = invoke(args);
 

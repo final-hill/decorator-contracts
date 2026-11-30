@@ -1,6 +1,6 @@
 {
     "name": "@final-hill/decorator-contracts",
-    "version": "3.2.2",
+    "version": "4.0.0",
     "description": "Code Contracts for TypeScript and ECMAScript classes",
     "type": "module",
     "exports": {

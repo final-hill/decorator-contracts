@@ -2,7 +2,7 @@ import { assert, violationFailure } from './assert.mjs';
 import { contractsEnabled, Contracted } from './Contracted.mjs';
 import { classNameOf } from './name.mjs';
 import { assertDecoratorContext } from './decorator.mjs';
-import { failureLog, assertNotAwaitable, assertNotNormalizable, assertNotViolationFactory, assertNotWeakenable, describeArm, evaluateArm, type ArmOptions } from './admissibility.mjs';
+import { failureLog, assertNotAwaitable, assertNotNormalizable, assertNotViolationFactory, assertNotWeakenable, describeArm, evaluateArm, type ArmOptions, type ArmSubjects } from './admissibility.mjs';
 import type { StandardSchemaV1 } from './standard-schema.mjs';
 
 /**
@@ -75,7 +75,12 @@ export function assertInvariants<C extends typeof Contracted, T extends Instance
     if (registered.length === 0) return;
 
     const className = () => classNameOf(Class),
-        failures = failureLog();
+        failures = failureLog(),
+        // Built once for the whole check: every arm observes the same instance, so
+        // rebuilding the subject per arm allocates two closures for nothing. This
+        // runs on entry and exit of every feature and twice per accessor, which is
+        // the busiest contract in the library.
+        subjects: ArmSubjects = { predicate: () => ({ self: instance }), schema: () => instance };
 
     // AND-composed: every arm must hold for the instance to be valid. Invariants
     // are covariant, so a subtype may strengthen the obligation but never weaken
@@ -83,7 +88,7 @@ export function assertInvariants<C extends typeof Contracted, T extends Instance
     for (const [index, entry] of registered.entries()) {
         const result = evaluateArm(
             entry.arm,
-            { predicate: () => ({ self: instance }), schema: () => instance },
+            subjects,
             '@invariant',
             className,
             index,

@@ -178,7 +178,7 @@ invariant runs once during construction, so reset any evaluation counter afterwa
 
 | Technique | Works? |
 | --- | --- |
-| Subclass override | **yes** — the sanctioned seam; the override's `@demands` is OR-ed with the base's, so the double admits whatever either arm permits |
+| Subclass override | **yes** — the sanctioned seam; the override's `@demands` forms a conjunction that is OR-ed with the base's, so the double admits whatever either class admits |
 | Subclass that records, then calls `super` | **yes** — a spy |
 | Patch the prototype | yes, because the prototype is not proxied |
 | `Object.defineProperty(instance, 'publicMethod', …)` | **no** — refused by the encapsulation rule |
@@ -232,6 +232,21 @@ contracted class in the project.
 
 A subclass reports the base's arms and its own, so an inherited verb is not falsely
 reported as undeclared.
+
+`@demands` composes as an OR of ANDs, so a feature's arms are ANDed within a class and
+the classes are OR-ed. `metadata.demands[feature]` is therefore a list of groups, one
+conjunction per declaring class, which is exactly the shape the runtime evaluates:
+
+```typescript
+import { getFeatureContracts } from '@final-hill/decorator-contracts';
+
+test('the base requires both clauses, and the subclass is an alternative', () => {
+    const [base, sub] = getFeatureContracts(SubAccount, 'withdraw').demands;
+
+    nodeAssert.strictEqual(base.arms.length, 2, 'both base clauses must hold');
+    nodeAssert.strictEqual(sub.arms.length, 1, 'the subclass conjunction is OR-ed with the base');
+});
+```
 
 Enumerate the verbs the rule is about, as above, rather than iterating the keys of
 `metadata.demands`. A key is present for every member a decorator accepted, and that

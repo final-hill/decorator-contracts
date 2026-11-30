@@ -1,5 +1,5 @@
 import type { Contracted } from './Contracted.mjs';
-import type { RegisteredDemands } from './demands.mjs';
+import type { DemandsGroup } from './demands.mjs';
 import type { RegisteredEnsures } from './ensures.mjs';
 import type { RegisteredInvariant } from './invariant.mjs';
 import { rescueDeclarationOf, type RescueDeclaration } from './rescue.mjs';
@@ -25,8 +25,15 @@ export interface ContractMetadata {
      */
     invariants: readonly RegisteredInvariant[];
 
-    /** Precondition arms, keyed by feature name. */
-    demands: Readonly<Record<PropertyKey, readonly RegisteredDemands[]>>;
+    /**
+     * Precondition groups, keyed by feature name.
+     *
+     * Each feature's value is a list of **conjunctions**, one per class that declared
+     * an arm: every arm in a group must hold, and the call is admitted when any group
+     * does. That is contravariance — a subtype may accept wider input, so its group is
+     * an alternative to the inherited one rather than a restriction on it.
+     */
+    demands: Readonly<Record<PropertyKey, readonly DemandsGroup[]>>;
 
     /** Postcondition arms, keyed by feature name. */
     ensures: Readonly<Record<PropertyKey, readonly RegisteredEnsures[]>>;
@@ -60,8 +67,14 @@ export interface ContractMetadata {
  * so an assertion built from this list describes what actually happens.
  */
 export interface FeatureContracts {
-    /** The feature's precondition arms, in evaluation order. */
-    demands: readonly RegisteredDemands[];
+    /**
+     * The feature's precondition groups, in evaluation order.
+     *
+     * One group per class that declared an arm. Every arm in a group must hold, and
+     * the groups are ORed, so this is the shape the runtime evaluates. A feature with
+     * no precondition has an empty list.
+     */
+    demands: readonly DemandsGroup[];
 
     /** The feature's postcondition arms, in evaluation order. */
     ensures: readonly RegisteredEnsures[];
@@ -74,6 +87,7 @@ export interface FeatureContracts {
 }
 
 const NO_ARMS: readonly never[] = Object.freeze([]);
+const NO_GROUPS: readonly DemandsGroup[] = Object.freeze([]);
 
 const EMPTY: ContractMetadata = Object.freeze({
     invariants: NO_ARMS as readonly RegisteredInvariant[],
@@ -154,6 +168,36 @@ const copyEntries = <Entry extends { arm: unknown; options?: object }>(
 };
 
 /**
+ * Copies one group's arms, freezing the group so its conjunction cannot be rewritten.
+ *
+ * The group's class tag is non-enumerable, so the spread that builds the copy carries
+ * the arms but not the tag — a consumer can read the conjunction without learning, or
+ * forging, which class declared it.
+ */
+const copyGroup = (group: DemandsGroup): DemandsGroup =>
+    Object.freeze({ arms: Object.freeze(group.arms.map(copyArm)) });
+
+/**
+ * Copies a record of per-feature precondition groups.
+ *
+ * Each group and each arm within it is copied, for the reason {@link copyEntries}
+ * gives: freezing an array is shallow, and a caller who could reach a live arm would
+ * be editing the contract their own class is checked against.
+ */
+const copyGroups = (
+    source: Readonly<Record<PropertyKey, readonly DemandsGroup[]>> | undefined,
+): Readonly<Record<PropertyKey, readonly DemandsGroup[]>> => {
+    if (!source) return Object.freeze({});
+
+    const copy: Record<PropertyKey, readonly DemandsGroup[]> = {};
+
+    for (const key of Reflect.ownKeys(source))
+        copy[key] = Object.freeze((source[key] as readonly DemandsGroup[]).map(copyGroup));
+
+    return Object.freeze(copy);
+};
+
+/**
  * Reports the contracts declared on a class.
  *
  * Use this instead of reading `Contracted[Symbol.metadata]`. The symbol is a
@@ -177,7 +221,7 @@ export function getContractMetadata<Class extends typeof Contracted>(
 
     return Object.freeze({
         invariants: Object.freeze((metadata.invariants ?? []).map(copyArm)),
-        demands: copyEntries<RegisteredDemands>(metadata.demands),
+        demands: copyGroups(metadata.demands),
         ensures: copyEntries<RegisteredEnsures>(metadata.ensures),
         rescue: copyRescueMap(metadata.rescue),
         classRescue: metadata.classRescue && copyRescue(metadata.classRescue),
@@ -204,14 +248,15 @@ export function getFeatureContracts<Class extends typeof Contracted>(
     feature: PropertyKey,
 ): FeatureContracts {
     const metadata = getContractMetadata(Class),
-        rescue = rescueDeclarationOf(metadata, feature);
+        rescue = rescueDeclarationOf(metadata, feature),
+        // Already copies, from `getContractMetadata`. Rebuilt here rather than shared
+        // so that the object a caller mutates is not the one the other accessor handed
+        // them.
+        groups = (metadata.demands[feature] ?? NO_GROUPS) as readonly DemandsGroup[];
 
     return Object.freeze({
-        demands: (metadata.demands[feature] ?? NO_ARMS) as readonly RegisteredDemands[],
+        demands: Object.freeze(groups.map(copyGroup)),
         ensures: (metadata.ensures[feature] ?? NO_ARMS) as readonly RegisteredEnsures[],
-        // Already a copy: `getContractMetadata` copied the map. Re-copied here so
-        // that the object a caller mutates is not the one they received from the
-        // other accessor.
         rescue: rescue && copyRescue(rescue),
     });
 }

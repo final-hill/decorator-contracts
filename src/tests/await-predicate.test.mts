@@ -219,10 +219,13 @@ describe('An awaited predicate on an async feature', () => {
     });
 
     describe('what a verdict means is unaffected by awaiting', () => {
-        test('a rejected predicate is a failed arm, so a sibling arm may permit the call', async () => {
+        test('a rejected predicate is a failed arm, so a sibling class may permit the call', async () => {
+            // The rejecting arm and the permitting arm are in different classes,
+            // so their conjunctions are ORed: the base rejects, the subclass
+            // admits, and the call proceeds. Within one class the arms would AND
+            // instead, which is why the two are split across classes here.
             @invariant(() => true)
-            class Foo extends Contracted {
-                @demands(() => true)
+            class Base extends Contracted {
                 @demands(
                     async () => { throw new Denied('cannot answer'); },
                     { awaitPredicate: true },
@@ -230,12 +233,18 @@ describe('An awaited predicate on an async feature', () => {
                 async m(): Promise<void> { }
             }
 
-            const foo = Foo.new() as Foo;
+            @invariant(() => true)
+            class Sub extends Base {
+                @demands(() => true)
+                override async m(): Promise<void> { }
+            }
 
-            // The rejecting arm is evaluated first, then the permitting one. A
-            // rejection that aborted the composition would deny a call the contract
-            // permits.
-            await foo.m();
+            const sub = Sub.new() as Sub;
+
+            // The rejecting class is evaluated first and fails; the subclass
+            // conjunction admits the call. A rejection that aborted the composition
+            // would deny a call the contract permits.
+            await sub.m();
         });
 
         test('when every arm fails the rejection is raised instead of an AssertionError', async () => {

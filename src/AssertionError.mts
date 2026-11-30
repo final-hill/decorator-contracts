@@ -29,8 +29,9 @@ export interface ContractViolation {
     /**
      * The indices, within the contract's composition list, that failed.
      *
-     * `@demands` is OR-composed, so a failure lists every arm; `@ensures` and
-     * `@invariant` are AND-composed, so a failure lists the one that broke.
+     * `@demands` composes as an OR of ANDs, so a failure lists every arm that
+     * rejected the call — any class conjunction could have admitted it. `@ensures`
+     * and `@invariant` are AND-composed, so a failure lists only the arms that broke.
      */
     failedIndices: number[];
     /**

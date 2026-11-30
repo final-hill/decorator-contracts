@@ -4,10 +4,12 @@ import nodeAssert from 'node:assert/strict';
 
 /**
  * https://github.com/final-hill/decorator-contracts/issues/342
+ * https://github.com/final-hill/decorator-contracts/issues/377
  *
- * `@demands` is OR-composed, so an arm added on a subclass cannot narrow the
- * precondition: satisfying any inherited arm still permits the call. The
- * declaration reads as a restriction, so it is diagnosed where it is written.
+ * `@demands` arms are ANDed within a class but ORed across classes, so an arm added
+ * on a subclass cannot narrow what an inherited class admits: satisfying an
+ * inherited conjunction still permits the call. The declaration reads as a
+ * restriction, so it is diagnosed where it is written.
  *
  * The declarations below run at module load, which is when the diagnostic fires;
  * each suite captures `console.warn` around the class definition it is testing.
@@ -46,8 +48,8 @@ describe('A subclass `@demands` arm that cannot narrow is reported', () => {
         });
 
         nodeAssert.strictEqual(warnings.length, 1);
-        nodeAssert.match(warnings[0], /@demands on m adds an arm to a precondition/);
-        nodeAssert.match(warnings[0], /cannot narrow what the base permits/);
+        nodeAssert.match(warnings[0], /@demands on m adds a class whose precondition is OR-ed/);
+        nodeAssert.match(warnings[0], /cannot narrow what an inherited class admits/);
     });
 
     test('the message says how to proceed', () => {
@@ -65,7 +67,7 @@ describe('A subclass `@demands` arm that cannot narrow is reported', () => {
             void Sub;
         });
 
-        nodeAssert.match(warning, /Move the restriction to the base feature/);
+        nodeAssert.match(warning, /Put the restriction in the base feature/);
         nodeAssert.match(warning, /`allowWeakening`/);
     });
 
@@ -85,7 +87,7 @@ describe('A subclass `@demands` arm that cannot narrow is reported', () => {
             void Sub;
         });
 
-        nodeAssert.match(warning, /already has 2 inherited arm\(s\)/);
+        nodeAssert.match(warning, /OR-ed with 2 inherited arm\(s\)/);
     });
 
     test('it fires on a grandchild too, counting the whole inherited list', () => {
@@ -108,7 +110,7 @@ describe('A subclass `@demands` arm that cannot narrow is reported', () => {
             void Leaf;
         });
 
-        nodeAssert.match(warning, /already has 2 inherited arm\(s\)/);
+        nodeAssert.match(warning, /OR-ed with 2 inherited arm\(s\)/);
     });
 
     test('it is reported once per feature, however many arms the class declares', () => {
@@ -335,9 +337,11 @@ describe('The asymmetry with `@ensures` is real, not a documentation claim', () 
 
     test('a narrowing-looking subclass `@demands` has no effect on its own', () => {
         /*
-         * The defect this PBI is about, asserted as behaviour: the subclass arm
-         * rejects `x === 1`, and the inherited arm permits it, so the call is
-         * permitted. The declaration did not narrow anything.
+         * A subclass's conjunction is OR-ed with the inherited one, so a subclass
+         * arm cannot narrow what the base admits: the subclass arm rejects `x === 1`,
+         * but the inherited conjunction permits it, so the call proceeds. That is the
+         * cross-class weakening the diagnostic warns about, asserted here as
+         * behaviour rather than only as a message.
          */
         class Base extends Contracted {
             @demands(({ args: [x] }: { args: [number] }) => x >= 0)
@@ -349,7 +353,7 @@ describe('The asymmetry with `@ensures` is real, not a documentation claim', () 
             override m(x: number): number { return x; }
         }
 
-        nodeAssert.strictEqual((Sub.new() as any).m(1), 1, 'the inherited arm still permits the call');
+        nodeAssert.strictEqual((Sub.new() as any).m(1), 1, 'the inherited conjunction still permits the call');
     });
 });
 
@@ -369,9 +373,9 @@ describe('The effective arms are inspectable, so a test can assert them', () => 
         }
 
         nodeAssert.deepStrictEqual(
-            getFeatureContracts(Sub, 'm').demands.map(entry => entry.arm),
-            [baseArm, subArm],
-            'the arm that decides whether the call proceeds is the inherited one',
+            getFeatureContracts(Sub, 'm').demands.map(group => group.arms.map(entry => entry.arm)),
+            [[baseArm], [subArm]],
+            'the base conjunction is an alternative the subclass conjunction is OR-ed with',
         );
     });
 });

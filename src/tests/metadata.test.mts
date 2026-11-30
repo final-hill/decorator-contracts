@@ -5,10 +5,11 @@ import { Contracted, demands, ensures, getContractMetadata, getFeatureContracts,
 /**
  * https://github.com/final-hill/decorator-contracts/issues/335
  *
- * `Contracted[Symbol.metadata]` was a working introspection surface with a wrong
- * published type: it declared `DemandsPredicate[]` where the decorators store
- * `{ arm, options }`. A consumer writing `metadata.demands.foo[0](self)` compiled
- * and then threw at runtime.
+ * `Contracted[Symbol.metadata]` is a supported introspection surface, but its
+ * published type must describe what the decorators store or a consumer compiles
+ * against a shape that throws at runtime. A demand is a group of `{ arm, options }`
+ * entries; a consumer writing `metadata.demands.foo[0](self)` expects a callable and
+ * is refused here.
  *
  * These pin the published types against the values the decorators actually store,
  * and the accessors that make the surface safe to read.
@@ -18,15 +19,16 @@ const ARM_A = (_self: Contracted) => true;
 const ARM_B = (_self: Contracted) => true;
 
 describe('The declared metadata types match what the decorators store', () => {
-    test('a demand entry is `{ arm, options }`, not a bare predicate', () => {
+    test('a demand is a group of `{ arm, options }` entries, not a bare predicate', () => {
         class Foo extends Contracted {
             @demands(ARM_A)
             m(): void { }
         }
 
-        const entry = getContractMetadata(Foo).demands['m'][0];
+        const [group] = getContractMetadata(Foo).demands['m'],
+            [entry] = group.arms;
 
-        // The bug: `Predicate[]` said this was callable.
+        // The entry is a record, not a callable: a consumer writes `entry.arm(…)`.
         nodeAssert.strictEqual(typeof entry, 'object');
         nodeAssert.strictEqual(entry.arm, ARM_A, 'the arm is the predicate the consumer declared');
     });
@@ -68,7 +70,7 @@ describe('The declared metadata types match what the decorators store', () => {
 });
 
 describe('Effective arms are reported in evaluation order', () => {
-    test('inherited arms come before the subclass arms', () => {
+    test('inherited groups come before the subclass group', () => {
         class Base extends Contracted {
             public _n = 0;
 
@@ -81,16 +83,16 @@ describe('Effective arms are reported in evaluation order', () => {
             override m(): void { this._n++; }
         }
 
-        const arms = getFeatureContracts(Sub, 'm').demands;
+        const groups = getFeatureContracts(Sub, 'm').demands;
 
         nodeAssert.deepStrictEqual(
-            arms.map(entry => entry.arm),
-            [ARM_A, ARM_B],
-            'the base arm is inherited first, then the subclass arm',
+            groups.map(group => group.arms.map(entry => entry.arm)),
+            [[ARM_A], [ARM_B]],
+            'the base conjunction is inherited first, then the subclass conjunction',
         );
     });
 
-    test('within one class the arms are in reverse source order', () => {
+    test('within one class the arms are in reverse source order, in one group', () => {
         class Foo extends Contracted {
             public _n = 0;
 
@@ -100,10 +102,10 @@ describe('Effective arms are reported in evaluation order', () => {
             m(): void { this._n++; }
         }
 
-        nodeAssert.deepStrictEqual(
-            getFeatureContracts(Foo, 'm').demands.map(entry => entry.arm),
-            [ARM_B, ARM_A],
-        );
+        const groups = getFeatureContracts(Foo, 'm').demands;
+
+        nodeAssert.strictEqual(groups.length, 1, 'one class contributes one conjunction');
+        nodeAssert.deepStrictEqual(groups[0].arms.map(entry => entry.arm), [ARM_B, ARM_A]);
     });
 
     test('a feature with no contract reports empty lists, not undefined', () => {
@@ -157,30 +159,34 @@ describe('Metadata cannot be mutated through the public surface', () => {
 
         nodeAssert.strictEqual(Object.isFrozen(metadata.invariants), true);
         nodeAssert.strictEqual(Object.isFrozen(metadata.demands['m']), true);
+        nodeAssert.strictEqual(Object.isFrozen(metadata.demands['m'][0]), true);
+        nodeAssert.strictEqual(Object.isFrozen(metadata.demands['m'][0].arms), true);
         nodeAssert.strictEqual(Object.isFrozen(metadata.demands), true);
     });
 
-    test('pushing a fabricated arm is refused', () => {
+    test('pushing a fabricated group or arm is refused', () => {
         const metadata = getContractMetadata(WithInvariant) as any;
 
-        nodeAssert.throws(() => metadata.demands['m'].push({ arm: () => false }));
+        nodeAssert.throws(() => metadata.demands['m'].push({ arms: [] }));
+        nodeAssert.throws(() => metadata.demands['m'][0].arms.push({ arm: () => false }));
         nodeAssert.throws(() => metadata.invariants.push({ arm: () => false }));
     });
 
     test('replacing a feature entry is refused', () => {
         const metadata = getContractMetadata(WithInvariant) as any;
 
-        nodeAssert.throws(() => { metadata.demands['m'] = [{ arm: () => false }]; });
+        nodeAssert.throws(() => { metadata.demands['m'] = [{ arms: [] }]; });
         nodeAssert.throws(() => { metadata.rescue['m'] = { handler: () => { } }; });
     });
 
     test('the class keeps the contracts it was defined with', () => {
         const metadata = getContractMetadata(WithInvariant) as any;
 
-        nodeAssert.throws(() => metadata.demands['m'].push({ arm: () => false }));
+        nodeAssert.throws(() => metadata.demands['m'].push({ arms: [] }));
 
         // A mutation attempt must not have reached the record the runtime reads.
         nodeAssert.strictEqual(getFeatureContracts(WithInvariant, 'm').demands.length, 1);
+        nodeAssert.strictEqual(getFeatureContracts(WithInvariant, 'm').demands[0].arms.length, 1);
         nodeAssert.strictEqual(getContractMetadata(WithInvariant).invariants.length, 1);
     });
 
@@ -190,11 +196,12 @@ describe('Metadata cannot be mutated through the public surface', () => {
          * writes through to the record the runtime consults, so a "read" API could
          * disable the precondition it was asked to report on.
          */
-        const metadata = getContractMetadata(WithInvariant) as any;
+        const metadata = getContractMetadata(WithInvariant) as any,
+            entry = metadata.demands['m'][0].arms[0];
 
-        nodeAssert.strictEqual(Object.isFrozen(metadata.demands['m'][0]), true, 'the entry itself is frozen');
+        nodeAssert.strictEqual(Object.isFrozen(entry), true, 'the entry itself is frozen');
         nodeAssert.strictEqual(Object.isFrozen(metadata.invariants[0]), true);
-        nodeAssert.throws(() => { metadata.demands['m'][0].arm = () => false; });
+        nodeAssert.throws(() => { entry.arm = () => false; });
         nodeAssert.throws(() => { metadata.invariants[0].arm = () => false; });
     });
 
@@ -263,9 +270,9 @@ describe('Metadata cannot be mutated through the public surface', () => {
         const metadata = getContractMetadata(Guard) as any;
 
         for (const attempt of [
-            () => { metadata.demands['inc'][0].arm = () => true; },
-            () => { metadata.demands['inc'].push({ arm: () => true }); },
-            () => { metadata.demands['inc'] = [{ arm: () => true }]; },
+            () => { metadata.demands['inc'][0].arms[0].arm = () => true; },
+            () => { metadata.demands['inc'][0].arms.push({ arm: () => true }); },
+            () => { metadata.demands['inc'].push({ arms: [] }); },
         ]) nodeAssert.throws(attempt, 'every mutation is refused');
 
         const guard = Guard.new() as Guard;
@@ -279,10 +286,15 @@ describe('Metadata cannot be mutated through the public surface', () => {
             second = getContractMetadata(Subject);
 
         nodeAssert.notStrictEqual(first.demands, second.demands, 'the record is copied per call');
-        nodeAssert.notStrictEqual(first.demands['m'][0], second.demands['m'][0], 'the entry is copied too');
+        nodeAssert.notStrictEqual(first.demands['m'][0], second.demands['m'][0], 'the group is copied too');
+        nodeAssert.notStrictEqual(
+            first.demands['m'][0].arms[0],
+            second.demands['m'][0].arms[0],
+            'and the entry within it',
+        );
         nodeAssert.strictEqual(
-            first.demands['m'][0].arm,
-            second.demands['m'][0].arm,
+            first.demands['m'][0].arms[0].arm,
+            second.demands['m'][0].arms[0].arm,
             'but the declared arm keeps its identity',
         );
     });
