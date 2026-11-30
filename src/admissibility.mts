@@ -42,6 +42,24 @@ export type Admissibility = {
 /** Options a decorator accepts alongside an arm. */
 export interface ArmOptions {
     /**
+     * Identify this arm in a failure, without matching its source text.
+     *
+     * A `ContractViolation` reports its failing arms as positions and source text.
+     * The positions index a composition list the handler never receives, and the
+     * text is whatever `toString()` returns — which a build rewrites, and which two
+     * schema arms from one vendor share. A name is the stable key a handler branches
+     * on, and it survives a build because it is the author's string.
+     *
+     * It is reported as `violation.failedArms[i].name` and in the failure message.
+     *
+     * Unique among the arms a feature evaluates, which is what makes it a key: the
+     * inherited arms are counted too, because a handler declared once on a base
+     * feature also receives a subclass's failure. A duplicate is refused where it is
+     * written.
+     */
+    name?: string;
+
+    /**
      * Replace the subject with the schema's `Output`.
      *
      * Off by default. `validate` may transform what it returns, and applying that
@@ -347,6 +365,48 @@ export const assertNotWeakenable = (contract: string, options: ArmOptions | unde
         `${contract} cannot declare allowWeakening: only a precondition can be weakened, because only `
         + '`@demands` ORs its arms across classes. A subclass arm on an AND-composed contract strengthens the '
         + 'obligation and takes effect, so there is no warning to suppress.',
+    );
+}
+
+/**
+ * Rejects an arm named the same as another arm the feature evaluates.
+ *
+ * The name is a key, so two arms sharing one cannot be told apart by the consumer
+ * who asked for it, and which of them a handler matched would be arbitrary.
+ *
+ * The `existing` list must be the arms the feature evaluates **before** this one is
+ * added, inherited ones included: a handler is declared once on a base feature and
+ * still receives a subclass's failure, so a subclass arm reusing a base name is
+ * exactly the collision a single class's arms would not reveal.
+ *
+ * A nameless declaration is accepted — `name` is optional, and an arm without one
+ * simply reports `undefined` — so the check is for what would collide, not for the
+ * option's presence.
+ *
+ * @param contract - The contract name, for the message.
+ * @param label - The feature, for the message.
+ * @param existing - The arms already registered for the feature, in evaluation order.
+ * @param options - The declaration's options, which may carry the name.
+ * @throws {TypeError} If another arm already carries the same name.
+ */
+export const assertUniqueArmName = (
+    contract: string,
+    label: string,
+    existing: ReadonlyArray<{ options?: ArmOptions }>,
+    options: ArmOptions | undefined,
+): void => {
+    const name = options?.name;
+
+    if (name === undefined) return;
+
+    const clash = existing.find(entry => entry.options?.name === name);
+
+    if (clash === undefined) return;
+
+    throw new TypeError(
+        `${contract} on ${label} declares an arm named '${name}', which another arm on this feature already `
+        + 'uses. A name identifies one arm in a failure, so it must be unique among the arms the feature '
+        + 'evaluates — inherited ones included.',
     );
 }
 

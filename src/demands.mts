@@ -4,6 +4,7 @@ import { classNameOf } from './name.mjs';
 import { assertAwaitableFeature, assertFeatureContractTarget } from './decorator.mjs';
 import {
     alreadyReported, failureLog, isAwaitableArm, assertAwaitableArm, assertNormalizable, assertViolationFactory,
+    assertUniqueArmName,
     describeArm, evaluateArm, evaluateArmAsync, inheritedArms, reportWeakeningArm, selectViolationFactory,
     type Admissibility, type ArmFailures, type ArmOptions, type ArmSubjects, type FailureLog,
 } from './admissibility.mjs';
@@ -270,9 +271,24 @@ export const demands: DemandsDecorator = (arm, options) => (feature, ctx) => {
     // The groups are stored, not a flat list, because the grouping is what the
     // runtime evaluates: `withDemandsArm` appends to this class's group or starts a
     // new one, so the stored record already is `(a1 ∧ a2) ∨ (b1 ∧ b2) …`.
+    //
+    // The record read here holds every arm the feature already evaluates — the
+    // inherited conjunctions through the metadata prototype, and this class's own
+    // from the decorators that ran before this one. That is the set a name must not
+    // collide with, because a handler declared once on a base feature also receives
+    // a subclass arm's failure.
+    const registered = ((ctx.metadata as any)?.demands?.[ctx.name] ?? NO_GROUPS) as readonly DemandsGroup[];
+
+    assertUniqueArmName(
+        '@demands',
+        String(ctx.name),
+        registered.flatMap(entry => entry.arms),
+        options,
+    );
+
     const group = groupTagFor(ctx.metadata),
         groups = withDemandsArm(
-            (ctx.metadata as any)?.demands?.[ctx.name] ?? NO_GROUPS,
+            registered,
             group,
             { arm: arm as DemandsArm<Contracted>, options },
         );
@@ -367,6 +383,7 @@ function raiseDemandsFailure(
         'A precondition was not satisfied, so the feature was not entered.',
         describeArm,
         selectViolationFactory(ds),
+        ds.map(entry => entry.options?.name),
     );
 }
 

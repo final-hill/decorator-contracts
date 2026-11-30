@@ -1,4 +1,4 @@
-import { AssertionError, type ContractKind, type ContractViolation } from "./AssertionError.mjs";
+import { AssertionError, type ContractKind, type ContractViolation, type FailedArm } from "./AssertionError.mjs";
 import type { StandardSchemaV1 } from './standard-schema.mjs';
 import { isSchema, type ArmFailures, type ViolationFactory } from './admissibility.mjs';
 
@@ -150,20 +150,24 @@ const describeThrown = (value: unknown): string => {
  * as whichever it actually is. Calling a schema a predicate would be wrong;
  * calling a predicate an arm would be vaguer than the caller needs. An arm that
  * threw is marked, so a reader can tell a thrown value from a `false` verdict
- * without unpacking the violation.
+ * without unpacking the violation. A named arm shows its name before its
+ * description, so a reader of the message alone can tell which declaration it was.
  */
 const describeArms = (
     arms: readonly unknown[],
     failedIndices: number[],
     predicates: string[],
     thrownIndices: ReadonlySet<number>,
+    names?: ReadonlyArray<string | undefined>,
 ): string => predicates
     .map((source, position) => {
         const index = failedIndices[position],
             noun = isSchema(arms[index]) ? 'schema' : 'predicate',
-            how = thrownIndices.has(index) ? ' threw' : '';
+            how = thrownIndices.has(index) ? ' threw' : '',
+            name = names?.[position],
+            label = name === undefined ? '' : ` '${name}'`;
 
-        return `${noun} #${index + 1}${how}: ${source}`;
+        return `${noun} #${index + 1}${label}${how}: ${source}`;
     })
     .join('; ');
 
@@ -196,6 +200,11 @@ const describeIssue = (issue: StandardSchemaV1.Issue): string => {
  * @param summary - A per-contract description of what the failure means.
  * @param issues - `issues` reported by failing schema arms, if any.
  * @param describe - Renders one arm for the message.
+ * @param thrown - The values the failing arms threw, when any of them threw.
+ * @param names - The name each failing arm was declared with, aligned with
+ *   `failedIndices`; `undefined` for an arm that declared none. Omitted by a caller
+ *   that has no names, which is what makes this additive to the published
+ *   signature.
  * @returns The message and the structured violation.
  */
 export function describeViolation(
@@ -208,23 +217,33 @@ export function describeViolation(
     issues?: ReadonlyArray<StandardSchemaV1.Issue>,
     describe: (arm: unknown) => string = String,
     thrown?: ReadonlyArray<{ index: number, value: unknown }>,
+    names?: ReadonlyArray<string | undefined>,
 ): { message: string, violation: ContractViolation } {
     const thrownIndices = thrown?.map(entry => entry.index),
-        thrownDescriptions = thrown?.map(entry => describeThrown(entry.value));
+        thrownDescriptions = thrown?.map(entry => describeThrown(entry.value)),
+        predicates = failedIndices.map(index => describe(arms[index])),
+        // The name is read by the arm's own index, not by its place among the
+        // failures: `position` counts failing arms while `index` is the arm's place in
+        // the composition, and the two diverge as soon as one arm passes.
+        failedArms: FailedArm[] = failedIndices.map((index, position) =>
+            names?.[index] === undefined
+                ? { index, predicate: predicates[position] }
+                : { index, name: names[index], predicate: predicates[position] });
 
     const violation: ContractViolation = {
         contract,
         className,
         feature,
         failedIndices,
-        predicates: failedIndices.map(index => describe(arms[index])),
+        predicates,
+        failedArms,
         ...(thrownIndices && thrownIndices.length > 0
             ? { thrownIndices, thrown: thrownDescriptions }
             : {}),
         ...(issues && issues.length > 0 ? { issues } : {}),
     };
 
-    return { message: describeMessage(contract, violation, arms, summary, issues), violation };
+    return { message: describeMessage(contract, violation, arms, summary, issues, failedArms), violation };
 }
 
 /**
@@ -234,6 +253,9 @@ export function describeViolation(
  * on them; this string exists for the reader who only ever sees the message, so it
  * names the feature, the unsatisfied arms, anything the failing schemas reported,
  * and what the failure means for the contract.
+ *
+ * The names come from the `failedArms` the record's own builder just produced, so
+ * they are passed in rather than read back off the optional public field.
  */
 const describeMessage = (
     contract: ContractKind,
@@ -241,12 +263,15 @@ const describeMessage = (
     arms: readonly unknown[],
     summary: string,
     issues: ReadonlyArray<StandardSchemaV1.Issue> | undefined,
+    failedArms: readonly FailedArm[],
 ): string => {
     const where = violation.feature === undefined
         ? violation.className
         : `${violation.className}.${violation.feature}`,
         threw: ReadonlySet<number> = new Set(violation.thrownIndices ?? []),
-        detail = describeArms(arms, violation.failedIndices, violation.predicates, threw),
+        detail = describeArms(
+            arms, violation.failedIndices, violation.predicates, threw,
+            failedArms.map(entry => entry.name)),
         noun = (arm: unknown) => isSchema(arm) ? 'schema' : 'predicate',
         nounPlural = (arm: unknown) => isSchema(arm) ? 'schemas' : 'predicates',
         count = pluralise(violation.failedIndices.length, arms.length, noun(arms[0]), nounPlural(arms[0])),
@@ -283,9 +308,10 @@ export function violationError(
     issues?: ReadonlyArray<StandardSchemaV1.Issue>,
     describe: (arm: unknown) => string = String,
     thrown?: ReadonlyArray<{ index: number, value: unknown }>,
+    names?: ReadonlyArray<string | undefined>,
 ): AssertionError {
     const { message, violation } = describeViolation(
-        contract, className, feature, arms, failedIndices, summary, issues, describe, thrown);
+        contract, className, feature, arms, failedIndices, summary, issues, describe, thrown, names);
 
     return new AssertionError(message, violation);
 }
@@ -416,6 +442,8 @@ const factoryFailure = (
  * every arm has been evaluated, which is the one point where the failure is final.
  *
  * @param factory - The contract's declared factory, if any arm declared one.
+ * @param names - The name each failing arm was declared with, aligned with the
+ *   failure log's indices; `undefined` for an arm that declared none.
  * @internal
  * Exported only because the three contract modules live in their own files and
  * import it. It takes an `ArmFailures`, which is not part of the published surface,
@@ -430,10 +458,11 @@ export function violationFailure(
     summary: string,
     describe: (arm: unknown) => string = String,
     factory?: ViolationFactory,
+    names?: ReadonlyArray<string | undefined>,
 ): unknown {
     const error = violationError(
         contract, className, feature, arms, failures.failed, summary,
-        failures.issues, describe, failures.thrown),
+        failures.issues, describe, failures.thrown, names),
         violation = error.violation as ContractViolation;
 
     if (factory)

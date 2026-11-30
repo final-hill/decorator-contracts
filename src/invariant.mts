@@ -2,7 +2,7 @@ import { assert, violationFailure } from './assert.mjs';
 import { contractsEnabled, Contracted } from './Contracted.mjs';
 import { classNameOf } from './name.mjs';
 import { assertDecoratorContext } from './decorator.mjs';
-import { failureLog, assertNotAwaitable, assertNotNormalizable, assertNotViolationFactory, assertNotWeakenable, describeArm, evaluateArm, type ArmOptions, type ArmSubjects } from './admissibility.mjs';
+import { failureLog, assertNotAwaitable, assertNotNormalizable, assertNotViolationFactory, assertNotWeakenable, assertUniqueArmName, describeArm, evaluateArm, type ArmOptions, type ArmSubjects } from './admissibility.mjs';
 import type { StandardSchemaV1 } from './standard-schema.mjs';
 
 /**
@@ -113,6 +113,8 @@ export function assertInvariants<C extends typeof Contracted, T extends Instance
         failures.entries,
         'The instance left the invariant unsatisfied.',
         describeArm,
+        undefined,
+        registered.map(entry => entry.options?.name),
     );
 }
 
@@ -129,6 +131,11 @@ export const invariant: InvariantDecorator = (arm, options) => (OriginalClass, c
     assert(OriginalClass.prototype instanceof Contracted, '@invariant decorator can only be applied to classes that extend Contracted');
 
     const existing = (metadata.invariants ?? []) as unknown as RegisteredInvariant[];
+
+    // A class-level arm is reported without a feature, so a name is the only way a
+    // message can say which invariant broke. That makes it a key across every arm
+    // the class declares, and across the inherited ones a handler would also see.
+    assertUniqueArmName('@invariant', classNameOf(OriginalClass), existing, options);
 
     metadata.invariants = [...existing, { arm, options }];
 };
