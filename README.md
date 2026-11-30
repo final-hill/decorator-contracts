@@ -375,7 +375,7 @@ interface ContractViolation {
 }
 ```
 
-`@demands` is OR-composed, so a failure lists **every** arm that rejected the call — any of them could have permitted it. `@ensures` and `@invariant` are AND-composed, so a failure lists only the arms that broke.
+`@demands` is OR-composed — arms stacked on the feature and arms inherited from a superclass alike — so a failure lists **every** arm that rejected the call, because any of them could have permitted it. `@ensures` and `@invariant` are AND-composed, so a failure lists only the arms that broke.
 
 An `AssertionError` raised by `assert()` itself has no `violation`, and supplies
 none of the fields above. An error the caller's own constructor builds is not an
@@ -1090,7 +1090,9 @@ class Foo extends Contracted {
 
 ### Subcontracting and Demands
 
-When subclassing, if a subclass defines its own `@demands` for a method, the resulting precondition is **weakened**: the subclass and base class demands are OR-ed together. The method can be called if **any** of the demands in the inheritance chain are satisfied.
+`@demands` is **OR-composed**, and the composition covers every arm the feature carries, whatever its source: several declared on one method in the same class, and each arm inherited from a superclass in the chain. They form one list, and the call is permitted if **any** arm in it is satisfied. No arm ever has to hold *as well as* another.
+
+Inheriting and overriding weakens the precondition, because the subclass and base class arms are OR-ed together:
 
 ```typescript
 class Base extends Contracted {
@@ -1104,6 +1106,25 @@ class Sub extends Base {
 }
 // The effective demand for Sub#foo is: (x >= 0) || (x === 42)
 ```
+
+Stacking two arms on one method composes the same way, in the same class:
+
+```typescript
+class Foo extends Contracted {
+    @demands(({ args: [x] }) => x % 2 === 0)
+    @demands(({ args: [x] }) => x >= 100)
+    bar(x: number): number { return x; }
+}
+// The effective demand for Foo#bar is: (x % 2 === 0) || (x >= 100)
+```
+
+A second `@demands` is therefore always a **widening**: `bar(2)` and `bar(150)` are both admitted, and no call that either arm admits is refused. Stacked decorators read as "both must hold" and mean the opposite. To require both conditions, write one arm that conjoins them:
+
+```typescript
+@demands(({ args: [x] }) => x % 2 === 0 && x >= 100)
+```
+
+The weakening diagnostic described under [Composition follows variance](#composition-follows-variance) compares an arm against the ones it **inherited**, so a stacked arm in the same class has nothing to be compared with and is reported to no one. A stacked arm intended as a restriction is therefore silent as well as inert, which is why the rule is stated here too.
 
 A demand is called with a `DemandsSubject`: `{ self, args }`. `args` is the
 **argument list** of the invocation, so destructure it inside the parameter:
@@ -1568,7 +1589,7 @@ The rules above are the substitution rules, not a convention:
 - **`@demands` is contravariant.** A subtype may accept *wider* input, so conditions are OR-composed and any inherited arm satisfies the call. A subtype adding an arm therefore **weakens** the precondition.
 - **`@ensures` and `@invariant` are covariant.** A subtype may promise *narrower* output and must preserve *more* state, so conditions are AND-composed and every arm must hold. A subtype adding an arm therefore **strengthens** the obligation.
 
-A schema arm composes exactly like a predicate arm, which is why no separate decorators exist: the rule belongs to the contract, not to the kind of arm.
+A schema arm composes exactly like a predicate arm, which is why no separate decorators exist: the rule belongs to the contract, not to the kind of arm. It also does not depend on where the arm came from. An arm stacked on a feature and an arm inherited from a superclass enter the same list, so two `@demands` on one method are OR-ed exactly as an inherited pair is — see [Subcontracting and Demands](#subcontracting-and-demands) — and two `@ensures` or two `@invariant` arms are AND-ed.
 
 **A narrowing subtype precondition has no effect, and that is correct.** Writing `@demands(z.number().min(5))` in a subtype does not restrict anything, because OR-composition keeps the inherited arm. A subtype is not permitted to narrow what its supertype accepts, so the runtime refuses to give it that power. TypeScript will not catch the mistake either — **method parameters are bivariant** under `strictFunctionTypes` — so this is a review obligation. Declare input schemas on the base feature.
 
