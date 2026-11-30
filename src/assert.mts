@@ -269,8 +269,9 @@ const describeMessage = (
  * of being written in each of `@invariant`, `@demands`, and `@ensures`.
  *
  * The composition rule stays with each contract, because it is not shared:
- * `@demands` is OR-composed (a subtype may weaken a precondition) while
- * `@invariant` and `@ensures` are AND-composed.
+ * `@demands` is a disjunction of conjunctions (one conjunction per declaring
+ * class, the classes ORed because a subtype may weaken a precondition), while
+ * `@invariant` and `@ensures` are conjunctions throughout.
  */
 export function violationError(
     contract: ContractKind,

@@ -43,13 +43,14 @@ describe('README subtyping examples', () => {
         bar(x: number): number { return x; }
     }
 
-    test('stacked demands are OR-ed too: a second arm widens, it does not require both', () => {
+    test('stacked demands are ANDed: both clauses of one requirement must hold', () => {
         const stacked = StackedD.new();
 
-        nodeAssert.strictEqual(stacked.bar(2), 2, 'even arm alone');
-        nodeAssert.strictEqual(stacked.bar(150), 150, 'large arm alone');
-        nodeAssert.throws(() => stacked.bar(3), AssertionError, 'neither arm');
-        nodeAssert.throws(() => stacked.bar(99), AssertionError, 'neither arm');
+        nodeAssert.strictEqual(stacked.bar(100), 100, 'the smallest value that is both even and large');
+        nodeAssert.strictEqual(stacked.bar(102), 102, 'even and large');
+        nodeAssert.throws(() => stacked.bar(2), AssertionError, 'even, but not large');
+        nodeAssert.throws(() => stacked.bar(101), AssertionError, 'large, but not even');
+        nodeAssert.throws(() => stacked.bar(3), AssertionError, 'neither clause');
     });
 
     class BaseE extends Contracted {

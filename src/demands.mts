@@ -3,9 +3,9 @@ import { contractsEnabled, Contracted } from "./Contracted.mjs";
 import { classNameOf } from './name.mjs';
 import { assertAwaitableFeature, assertFeatureContractTarget } from './decorator.mjs';
 import {
-    alreadyReported, failureLog, assertAwaitableArm, assertNormalizable, assertViolationFactory, describeArm,
-    evaluateArm, evaluateArmAsync, inheritedArms, reportWeakeningArm, selectViolationFactory,
-    type ArmFailures, type ArmOptions, type ArmSubjects,
+    alreadyReported, failureLog, isAwaitableArm, assertAwaitableArm, assertNormalizable, assertViolationFactory,
+    describeArm, evaluateArm, evaluateArmAsync, inheritedArms, reportWeakeningArm, selectViolationFactory,
+    type Admissibility, type ArmFailures, type ArmOptions, type ArmSubjects, type FailureLog,
 } from './admissibility.mjs';
 import type { StandardSchemaV1 } from './standard-schema.mjs';
 import type { FeatureDecoratorContext } from './types.mjs';
@@ -102,14 +102,134 @@ export type DemandsDecorator = {
     ) => void;
 };
 
-/** No arm is declared for a feature, so none is evaluated. */
-const NO_ARMS: readonly RegisteredDemands[] = Object.freeze([]);
+/** No class has declared an arm for the feature, so none is evaluated. */
+const NO_GROUPS: readonly DemandsGroup[] = Object.freeze([]);
 
-/** A registered precondition arm, with the options it was declared with. */
+/**
+ * A registered precondition arm, with the options it was declared with.
+ *
+ * A precondition composes in two directions at once, and the class that declared an
+ * arm is what tells them apart:
+ *
+ * - **Within one class** the arms are ANDed. Several `@demands` on one method are
+ *   clauses of one `require` assertion — "several clauses within a `require` block
+ *   are ANDed together" — so every one of them must hold.
+ * - **Across classes** the classes are ORed. A subtype may accept wider input than
+ *   its supertype, so satisfying any one class's conjunction is enough; that is
+ *   what makes a subclass arm a weakening rather than a restriction.
+ *
+ * The direction an arm composes in is not a field on the entry: it is decided by the
+ * group the entry belongs to. {@link DemandsGroup} is one class's conjunction, a
+ * feature's `demands` record is the list of those conjunctions, and the entry itself
+ * carries only what the consumer declared.
+ */
 export interface RegisteredDemands {
     arm: DemandsArm<Contracted>;
     options?: ArmOptions;
 }
+
+/**
+ * One class's clauses: a conjunction that is ORed with the other classes' clauses.
+ *
+ * This is the unit a precondition is built from. Every arm in one group must hold,
+ * and one group admitting the call is enough, because the groups are the
+ * alternatives a subtype adds. A feature with no arms has no groups, and one group
+ * holding one arm is the ordinary case.
+ */
+export interface DemandsGroup {
+    /** The arms this class declared, in evaluation order. Every one must hold. */
+    readonly arms: readonly RegisteredDemands[];
+}
+
+/**
+ * The tag issued to each decorating class.
+ *
+ * A class body's decorators must find *their own* group among the inherited ones, so
+ * they need to tell "the group this class is building" from "a group an ancestor
+ * wrote". A tag per class carries that identity. It is an opaque frozen token rather
+ * than the class's metadata object so that nothing reaching a consumer reveals or
+ * aliases the class's own record.
+ *
+ * Keyed on the metadata object because that is the value the compiler gives every
+ * decorator in one class body, so it is shared within a class and distinct across
+ * classes. A `WeakMap` so a class the caller drops is collectable.
+ */
+const groupOf = new WeakMap<object, object>();
+
+/**
+ * The tag for a decorating class, issuing one on first use.
+ *
+ * @param metadata - The decorating class's metadata object, which stands for the
+ *   class within a decorator call.
+ */
+const groupTagFor = (metadata: object): object => {
+    let tag = groupOf.get(metadata);
+
+    if (tag === undefined) {
+        tag = Object.freeze({});
+        groupOf.set(metadata, tag);
+    }
+
+    return tag;
+};
+
+/**
+ * The key a group's declaring class is tagged under.
+ *
+ * The tag is defined **non-enumerable**, so a spread or a `for…in` over the group —
+ * which is how `metadata.mts` copies it to hand a consumer — carries the arms but
+ * not this bookkeeping field. Nothing outside this module can read or forge it.
+ */
+const declaringGroup: unique symbol = Symbol('@demands group');
+
+/** A group that remembers which class's decorator is building it. */
+interface TaggedGroup extends DemandsGroup {
+    readonly arms: RegisteredDemands[];
+    readonly [declaringGroup]?: object;
+}
+
+/**
+ * Appends a declared arm to its class's group, starting that group when the class
+ * has not declared one yet.
+ *
+ * The groups are in evaluation order: inherited classes first, then this class. A
+ * decorator appends to whichever group carries its own class's tag, or pushes a new
+ * one — so several `@demands` on one method land in one conjunction, and each
+ * subclass adds its own alternative rather than merging into an inherited group. A
+ * group the decorator did not build carries no tag, so it can never equal this
+ * class's tag and a new arm starts a fresh group rather than extending another
+ * class's conjunction.
+ *
+ * The input is not mutated: it may be the record an ancestor class published.
+ *
+ * @param existing - The feature's groups as inherited and declared so far.
+ * @param tag - This class's tag, from {@link groupTagFor}.
+ * @param arm - The arm being registered.
+ * @returns A new group list, with this class's group last.
+ */
+const withDemandsArm = (
+    existing: readonly DemandsGroup[],
+    tag: object,
+    arm: RegisteredDemands,
+): readonly DemandsGroup[] => {
+    const groups = existing as readonly TaggedGroup[],
+        last = groups[groups.length - 1];
+
+    const current: TaggedGroup = {
+        arms: [...(last?.[declaringGroup] === tag ? last.arms : []), arm],
+    };
+
+    Object.defineProperty(current, declaringGroup, {
+        value: tag,
+        enumerable: false,
+        writable: false,
+        configurable: false,
+    });
+
+    return last?.[declaringGroup] === tag
+        ? [...groups.slice(0, -1), current]
+        : [...groups, current];
+};
 
 export const demands: DemandsDecorator = (arm, options) => (feature, ctx) => {
     assertFeatureContractTarget('@demands', feature, ctx);
@@ -118,10 +238,12 @@ export const demands: DemandsDecorator = (arm, options) => (feature, ctx) => {
     assertNormalizable(arm, '@demands', options);
     assertViolationFactory('@demands', options);
 
-    // A subclass arm reads as a restriction and is not one: OR-composition keeps
-    // every inherited arm, so satisfying any of them still permits the call. The
-    // diagnostic names that where the arm is written, which is the only point the
-    // author is looking at it.
+    // Across classes the conjunctions are ORed, so a subclass arm reads as a
+    // restriction and is not one: satisfying an inherited class's conjunction still
+    // permits the call, however strict this class's conjunction is. The diagnostic
+    // names that where the arm is written, which is the only point the author is
+    // looking at it. An arm stacked in the *same* class is ANDed and does narrow,
+    // which is why this consults only what was inherited.
     //
     // Reported once per feature: a class may carry several arms on one method, and
     // each decorator runs independently, so an unconditional report would print the
@@ -144,14 +266,36 @@ export const demands: DemandsDecorator = (arm, options) => (feature, ctx) => {
     // key this decorator writes has no static type until it is asserted. The
     // record's shape is asserted once here and read back through
     // `Contracted[Symbol.metadata]`, which is typed.
-    const ds = [
-        ...(ctx.metadata as any)?.demands?.[ctx.name] ?? [],
-        { arm, options }
-    ]
+    //
+    // The groups are stored, not a flat list, because the grouping is what the
+    // runtime evaluates: `withDemandsArm` appends to this class's group or starts a
+    // new one, so the stored record already is `(a1 ∧ a2) ∨ (b1 ∧ b2) …`.
+    const group = groupTagFor(ctx.metadata),
+        groups = withDemandsArm(
+            (ctx.metadata as any)?.demands?.[ctx.name] ?? NO_GROUPS,
+            group,
+            { arm: arm as DemandsArm<Contracted>, options },
+        );
+
+    // Within one class the arms are ANDed, so two arms that both replace the
+    // arguments would disagree about what the body receives. There is no correct
+    // winner, so the declaration is refused where it is written — the same rule
+    // `@ensures` applies to its normalizing arms, and for the same reason. Counting
+    // only this class's group is what makes it the rule: an inherited normalizer and
+    // this class's normalizer are alternatives in the OR, not a conjunction, and the
+    // first group to admit the call decides the arguments.
+    const normalizers = groups[groups.length - 1].arms.filter(entry => entry.options?.normalize);
+
+    if (normalizers.length > 1)
+        throw new TypeError(
+            `@demands for ${String(ctx.name)} declares ${normalizers.length} normalizing arms in one class; `
+            + 'at most one arm per class may normalize the arguments, because they would disagree about what '
+            + 'the body receives.',
+        );
 
     ctx.metadata.demands = {
         ...(ctx.metadata?.demands ?? {}),
-        [ctx.name]: ds
+        [ctx.name]: groups,
     };
 }
 
@@ -162,18 +306,58 @@ const demandsSubjects = (instance: Contracted, args: any[]): ArmSubjects => ({
 });
 
 /**
- * Raises the failure for a precondition no arm satisfied.
+ * Folds one arm's verdict into a conjunction's running state.
  *
- * All arms are reported, because OR-composition means any of them could have
- * permitted the call. A declared factory decides the error; failing that, a thrown
- * value is raised in place of the `AssertionError`, so a typed error survives.
+ * A conjunction admits the call only when **every** arm holds, so a rejected arm
+ * marks the conjunction failed and the walk continues to the next arm rather than
+ * leaving: a failure must name each clause that did not hold, not only the first.
+ * A passing arm contributes its normalized value when it produced one; at most one
+ * arm per class may normalize, so there is a single value for the conjunction to
+ * agree on.
+ *
+ * Stated once because the synchronous and awaited walks must agree about it. They
+ * cannot share the walk itself — one awaits each verdict — so the rule they share is
+ * this fold, and each walk is a thin loop around it.
+ *
+ * @param failures - The composition's failure log.
+ * @param index - The arm's position in the flattened evaluation order.
+ * @param outcome - The arm's verdict.
+ * @param state - The conjunction's running state, updated in place.
+ */
+const foldDemandsArm = (
+    failures: FailureLog,
+    index: number,
+    outcome: Admissibility,
+    state: { admitted: boolean, normalized: unknown },
+): void => {
+    if (!outcome.ok) {
+        failures.record(index, outcome);
+        state.admitted = false;
+
+        return;
+    }
+
+    if (outcome.value !== undefined) state.normalized = outcome.value;
+};
+
+/**
+ * Raises the failure for a precondition no class admitted.
+ *
+ * Every arm is reported, because a precondition is `(a1 ∧ a2) ∨ (b1 ∧ b2) …` and the
+ * call is refused only when no class's conjunction held, so every arm that rejected
+ * the call is one reason it could not proceed. The arms are flattened across the
+ * groups for the report, which names each clause in evaluation order. A declared
+ * factory decides the error; failing that, a thrown value is raised in place of the
+ * `AssertionError`, so a typed error survives.
  */
 function raiseDemandsFailure(
-    ds: readonly RegisteredDemands[],
+    groups: readonly DemandsGroup[],
     className: string,
     propertyKey: PropertyKey,
     failures: ArmFailures,
 ): never {
+    const ds = groups.flatMap(group => group.arms);
+
     throw violationFailure(
         '@demands',
         className,
@@ -189,19 +373,32 @@ function raiseDemandsFailure(
 /**
  * Evaluates the precondition for an invocation.
  *
- * The arms are OR-composed, which is the contravariance rule: a subtype may
- * weaken a precondition, so satisfying any inherited arm is enough. A schema arm
- * composes exactly like a predicate arm.
+ * The arms compose as `(a1 ∧ a2) ∨ (b1 ∧ b2) …`, one conjunction per declaring
+ * class, which is the two rules Design by Contract states separately:
  *
- * When an arm asks for normalization, the value it produced replaces the
- * arguments, and because OR-composition short-circuits, the **first passing arm**
- * decides what that value is. That is deterministic and matches evaluation order.
+ * - **Within one class the arms are ANDed.** Several `@demands` on one method are
+ *   clauses of a single `require` assertion, so the call is admitted only when
+ *   every one of them holds. A second arm narrows rather than widens.
+ * - **Across classes the conjunctions are ORed.** A subtype may accept wider input
+ *   than its supertype, so satisfying any one class's conjunction is enough: a
+ *   subclass arm is a genuine weakening because its class can still reject what an
+ *   inherited class admits, and an inherited class can still admit what the
+ *   subclass rejects.
+ *
+ * A schema arm composes exactly like a predicate arm, because the rule belongs to
+ * the contract rather than to the kind of arm.
+ *
+ * Every arm of a conjunction is evaluated even after one of them rejects, so a
+ * failure names each clause that did not hold rather than only the first. The arms
+ * of one class observe the arguments the call received; a normalizing arm replaces
+ * the arguments the body gets once its conjunction admits the call, and at most one
+ * arm per class may normalize, so the conjunction has one value to agree on.
  *
  * @param enabled - Whether the contracts are evaluated for this class. The lifecycle
  *   has already resolved the switch, so it passes its verdict rather than making this
  *   function walk the class chain a second time; a caller that reaches this function
  *   on its own omits it and the switch is resolved here.
- * @returns The arguments to use, which are the originals unless an arm
+ * @returns The arguments to use, which are the originals unless an admitting arm
  *   normalized them.
  */
 export function assertDemands(
@@ -213,31 +410,41 @@ export function assertDemands(
     if (!enabled) return args;
 
     const Class = instance.constructor as typeof Contracted,
-        ds = Class[Symbol.metadata]?.demands?.[propertyKey] ?? NO_ARMS;
+        groups = Class[Symbol.metadata]?.demands?.[propertyKey] ?? NO_GROUPS;
 
-    if (ds.length === 0) return args;
+    if (groups.length === 0) return args;
 
     const label = () => `${classNameOf(Class)}.${String(propertyKey)}`,
-        failures = failureLog();
+        failures = failureLog(),
+        // One subject for the whole call: every arm of every conjunction observes
+        // the arguments the caller supplied. A normalizing arm does not replace
+        // them mid-walk — the admitted conjunction's value is applied at the return
+        // — so rebuilding this per arm would allocate two closures for nothing.
+        subjects = demandsSubjects(instance, args);
 
-    for (let index = 0; index < ds.length; index++) {
-        const { arm, options } = ds[index],
-            result = evaluateArm(arm, demandsSubjects(instance, args), '@demands', label, index, options);
+    let index = 0;
 
-        // A later arm may still permit the call, so a rejected arm is recorded
-        // rather than returned from. Propagating a throw here would make a legal
-        // weakening arm unreachable.
-        if (!result.ok) {
-            failures.record(index, result);
+    // One conjunction per declaring class, ORed together. The first conjunction
+    // that holds admits the call; a rejected arm is recorded rather than returned
+    // from, because a later class may still admit the call and a throw must not
+    // make a legal weakening unreachable.
+    for (const group of groups) {
+        const state = { admitted: true, normalized: undefined as unknown };
 
-            continue;
+        for (const { arm, options } of group.arms) {
+            const at = index,
+                result = evaluateArm(arm, subjects, '@demands', label, at, options);
+
+            index++;
+
+            foldDemandsArm(failures, at, result, state);
         }
 
-        // Any satisfied arm fulfils the obligation.
-        return result.value === undefined ? args : result.value as any[];
+        if (state.admitted)
+            return state.normalized === undefined ? args : state.normalized as any[];
     }
 
-    raiseDemandsFailure(ds, classNameOf(Class), propertyKey, failures.entries!);
+    raiseDemandsFailure(groups, classNameOf(Class), propertyKey, failures.entries!);
 }
 
 /**
@@ -255,23 +462,31 @@ export function assertDemands(
  * does not re-export it.
  */
 export function demandsAwaitable(instance: Contracted, propertyKey: PropertyKey): boolean {
-    const Class = instance.constructor as typeof Contracted;
+    const Class = instance.constructor as typeof Contracted,
+        groups = Class[Symbol.metadata]?.demands?.[propertyKey] ?? NO_GROUPS;
 
-    return (Class[Symbol.metadata]?.demands?.[propertyKey] ?? NO_ARMS).some(entry => entry.options?.awaitPredicate);
+    // An awaited arm in *any* class puts the whole feature on the awaited path. The
+    // groups are walked in place rather than flattened first: the answer is a single
+    // boolean, so there is no combined list worth building to reach it.
+    for (const group of groups)
+        if (group.arms.some(isAwaitableArm)) return true;
+
+    return false;
 }
 
 /**
  * Evaluates the precondition for an invocation whose arms may answer with a promise.
  *
- * OR-composition decides the arms here too: a subtype may weaken a precondition,
- * so satisfying any arm is enough. Only the settlement differs, and it is stated
- * separately from {@link assertDemands} because the two boundaries differ: this
- * one hands back a promise, and a synchronous feature's precondition must be
- * decided before its body starts rather than in a microtask afterwards.
+ * The composition is the same OR of ANDs as {@link assertDemands}: one conjunction
+ * per declaring class, admitted when every one of its arms holds, and the call
+ * admitted when any conjunction holds. Only the settlement differs, and it is
+ * stated separately because the two boundaries differ: this one hands back a
+ * promise, and a synchronous feature's precondition must be decided before its body
+ * starts rather than in a microtask afterwards.
  *
- * A rejected predicate is a failed arm, exactly as a throwing one is, so a sibling
- * arm may still permit the call and the rejection is raised only if every arm
- * fails.
+ * A rejected predicate is a failed arm, exactly as a throwing one is, so it fails
+ * its class's conjunction and a sibling conjunction may still admit the call. The
+ * rejection is raised only when every conjunction has failed.
  */
 export async function assertDemandsAsync(
     instance: Contracted,
@@ -282,25 +497,33 @@ export async function assertDemandsAsync(
     if (!enabled) return args;
 
     const Class = instance.constructor as typeof Contracted,
-        ds = Class[Symbol.metadata]?.demands?.[propertyKey] ?? NO_ARMS;
+        groups = Class[Symbol.metadata]?.demands?.[propertyKey] ?? NO_GROUPS;
 
-    if (ds.length === 0) return args;
+    if (groups.length === 0) return args;
 
     const label = () => `${classNameOf(Class)}.${String(propertyKey)}`,
-        failures = failureLog();
+        failures = failureLog(),
+        // Hoisted for the same reason as the synchronous walk: `args` is fixed for
+        // the call, so every arm observes the same subject.
+        subjects = demandsSubjects(instance, args);
 
-    for (let index = 0; index < ds.length; index++) {
-        const { arm, options } = ds[index],
-            result = await evaluateArmAsync(arm, demandsSubjects(instance, args), '@demands', label, index, options);
+    let index = 0;
 
-        if (!result.ok) {
-            failures.record(index, result);
+    for (const group of groups) {
+        const state = { admitted: true, normalized: undefined as unknown };
 
-            continue;
+        for (const { arm, options } of group.arms) {
+            const at = index,
+                result = await evaluateArmAsync(arm, subjects, '@demands', label, at, options);
+
+            index++;
+
+            foldDemandsArm(failures, at, result, state);
         }
 
-        return result.value === undefined ? args : result.value as any[];
+        if (state.admitted)
+            return state.normalized === undefined ? args : state.normalized as any[];
     }
 
-    raiseDemandsFailure(ds, classNameOf(Class), propertyKey, failures.entries!);
+    raiseDemandsFailure(groups, classNameOf(Class), propertyKey, failures.entries!);
 }

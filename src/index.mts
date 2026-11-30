@@ -16,7 +16,7 @@ export {
     demands,
 } from './demands.mjs'
 export type {
-    DemandsArm, DemandsDecorator, DemandsPredicate, DemandsSubject, RegisteredDemands,
+    DemandsArm, DemandsDecorator, DemandsGroup, DemandsPredicate, DemandsSubject, RegisteredDemands,
 } from './demands.mjs'
 export {
     assertEnsures,

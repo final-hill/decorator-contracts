@@ -22,12 +22,13 @@ export type ViolationFactory = (violation: ContractViolation) => object;
  * The result of checking a subject against one contract arm.
  *
  * Predicates and schemas are adapted to this shape so that the composition rule
- * in each contract — OR for `@demands`, AND for `@invariant` and `@ensures` — is
- * written once rather than twice.
+ * in each contract — a conjunction within a clause group, a disjunction across
+ * groups for `@demands`, and a conjunction throughout for `@invariant` and
+ * `@ensures` — is written once rather than twice.
  *
  * An arm that threw reports `ok: false` with the thrown value preserved in
- * `thrown`. Composition continues past it: an `@demands` arm that throws is one
- * opinion that the call should not proceed, and a later arm may still permit it.
+ * `thrown`. Composition continues past it: an `@demands` arm that throws fails its
+ * class's conjunction, and a later class may still permit the call.
  * Keeping the value instead of letting it propagate is what makes an arm's own
  * error reachable without making the composition rule unreachable.
  */
@@ -81,18 +82,19 @@ export interface ArmOptions {
     /**
      * Suppress the warning a subclass `@demands` arm raises for narrowing.
      *
-     * `@demands` is OR-composed, so an arm added below an inherited one cannot
-     * narrow the precondition — satisfying any inherited arm still permits the
-     * call. That is easy to misread as a restriction, so declaring an arm on a
-     * feature that already has inherited arms warns.
+     * `@demands` arms are ANDed within a class but ORed across classes, so a
+     * subclass arm cannot narrow what an inherited class admits: satisfying the
+     * inherited conjunction still permits the call. That is easy to misread as a
+     * restriction, so declaring an arm on a feature that already has inherited arms
+     * warns. A second arm in the *same* class does narrow, and is not reported.
      *
      * The arm is a legal weakening, so the warning is a diagnostic and not a
      * refusal. Set this when the weakening is what was meant.
      *
-     * Only `@demands` reports it. `@ensures` and `@invariant` are AND-composed, so
-     * a subclass arm strengthens the obligation rather than appearing to restrict
-     * it, and those decorators **refuse** the option rather than accepting one that
-     * could never do anything.
+     * Only `@demands` reports it. `@ensures` and `@invariant` are AND-composed
+     * across classes too, so a subclass arm strengthens the obligation rather than
+     * appearing to restrict it, and those decorators **refuse** the option rather
+     * than accepting one that could never do anything.
      */
     allowWeakening?: boolean;
 
@@ -317,10 +319,11 @@ export const selectViolationFactory = (
 /**
  * Rejects `allowWeakening` on a contract that never reports a weakening.
  *
- * The option suppresses a diagnostic about OR-composition, which only a
- * precondition has. On an AND-composed contract it would be a declaration record
- * that says something the runtime has no use for, discoverable only by reading the
- * source, so it is refused at the point it is written rather than silently ignored.
+ * The option suppresses a diagnostic about the cross-class OR of preconditions,
+ * which only `@demands` has. On an AND-composed contract it would be a declaration
+ * record that says something the runtime has no use for, discoverable only by
+ * reading the source, so it is refused at the point it is written rather than
+ * silently ignored.
  *
  * This follows the rule the other options already follow: `normalize` is refused
  * where nothing can be replaced and `onViolation` where the failure must stay an
@@ -342,21 +345,26 @@ export const assertNotWeakenable = (contract: string, options: ArmOptions | unde
 
     throw new TypeError(
         `${contract} cannot declare allowWeakening: only a precondition can be weakened, because only `
-        + '`@demands` is OR-composed. A subclass arm on an AND-composed contract strengthens the obligation '
-        + 'and takes effect, so there is no warning to suppress.',
+        + '`@demands` ORs its arms across classes. A subclass arm on an AND-composed contract strengthens the '
+        + 'obligation and takes effect, so there is no warning to suppress.',
     );
 }
 
 /**
- * The inherited precondition arms a class's new arm composes with.
+ * The inherited precondition **arms** a class's new arm composes with, flattened
+ * across every class that declared one.
  *
  * Read from the **metadata object's prototype**, not from
  * `metadata.demands[feature]`. At the moment a decorator runs, that property still
- * holds only what was inherited — the merged list is written afterwards — so both
+ * holds only what was inherited — the merged groups are written afterwards — so both
  * reads agree today. The prototype is used because it is the record the compiler
  * gives each class for exactly this purpose — `Object.create(base[Symbol.metadata]
  * ?? null)` — and it keeps working if a decorator ever runs after another one has
- * already written the merged list.
+ * already written the merged record.
+ *
+ * The arms are flattened rather than counted per group because the diagnostic reports
+ * how many clauses a subclass alternative is OR-ed against, and a class may declare
+ * several.
  *
  * A class with no metadata of its own has a prototype of `null` and reports no
  * inherited arms, which is correct: there is nothing to have weakened.
@@ -370,9 +378,11 @@ export const assertNotWeakenable = (contract: string, options: ArmOptions | unde
  */
 export const inheritedArms = (metadata: object | undefined, feature: unknown): readonly unknown[] => {
     const inherited = Object.getPrototypeOf(metadata ?? {}) as
-        { demands?: Record<PropertyKey, readonly unknown[]> } | null;
+        { demands?: Record<PropertyKey, readonly { arms: readonly unknown[] }[]> } | null,
+        groups = (inherited?.demands as Record<PropertyKey, readonly { arms: readonly unknown[] }[]>
+            | undefined)?.[feature as PropertyKey];
 
-    return (inherited?.demands as Record<PropertyKey, readonly unknown[]> | undefined)?.[feature as PropertyKey] ?? [];
+    return groups?.flatMap(group => group.arms) ?? [];
 }
 
 /**
@@ -412,23 +422,26 @@ export const alreadyReported = (metadata: object, feature: unknown): boolean => 
 }
 
 /**
- * Describes an inherited precondition that a new arm cannot narrow.
+ * Describes a subclass precondition that cannot narrow what an inherited class
+ * permits.
  *
- * A subclass declaring `@demands` reads as a restriction — "the feature now
- * requires this as well" — and it is not one. `@demands` is OR-composed, because a
- * subtype may accept wider input but never narrower, so satisfying any inherited
- * arm still permits the call and the new arm decides nothing on its own. The
- * author believes the feature is stricter than it is.
+ * A precondition composes in two directions. Arms of one class are ANDed, so a
+ * second `@demands` in the same class genuinely narrows. Arms of *different* classes
+ * are ORed, so a subclass's conjunction is an alternative to the inherited one, not
+ * a restriction on it: satisfying the inherited conjunction still admits the call
+ * however strict the subclass's conjunction is. An author who writes a subclass arm
+ * reading it as "the feature now requires this as well too" has the wrong model of
+ * what the call does.
  *
- * Returns `undefined` when the arm is a genuine weakening (nothing inherited to be
- * weaker than) or when the diagnostic is switched off. It **warns** rather than
- * throws by default: a declared arm is always a legal weakening, and the defect is
- * the author's model of it, so refusing the class would break legitimate code. The
- * return value is the message so a stricter policy, or a test, can act on it.
+ * Returns `undefined` when nothing was inherited to be weaker than, or when the
+ * diagnostic is switched off. It **warns** rather than throws by default: a
+ * subclass arm is always a legal weakening, and the defect is the author's model of
+ * it, so refusing the class would break legitimate code. The return value is the
+ * message so a stricter policy, or a test, can act on it.
  *
- * `@ensures` and `@invariant` are unaffected: they are AND-composed, so a subclass
- * arm genuinely strengthens the obligation and there is nothing to report. They
- * refuse `allowWeakening` outright; see {@link assertNotWeakenable}.
+ * `@ensures` and `@invariant` are unaffected: they are AND-composed across classes
+ * too, so a subclass arm genuinely strengthens the obligation and there is nothing to
+ * report. They refuse `allowWeakening` outright; see {@link assertNotWeakenable}.
  *
  * @param contract - The contract name, for the message.
  * @param label - The feature, for the message.
@@ -448,15 +461,38 @@ export const reportWeakeningArm = (
     if (inherited.length === 0 || options?.allowWeakening) return undefined;
 
     const message =
-        `${contract} on ${label} adds an arm to a precondition that already has ${inherited.length} inherited `
-        + 'arm(s). `@demands` is OR-composed, so this arm cannot narrow what the base permits: satisfying any '
-        + 'inherited arm still allows the call. Move the restriction to the base feature, or declare the arm '
-        + 'with `allowWeakening` if a genuine weakening is what was meant.';
+        `${contract} on ${label} adds a class whose precondition is OR-ed with ${inherited.length} inherited `
+        + 'arm(s). `@demands` arms are ANDed within a class but ORed across classes, so this class cannot '
+        + 'narrow what an inherited class admits: satisfying any inherited conjunction still allows the call. '
+        + 'Put the restriction in the base feature, or declare the arm with `allowWeakening` if a genuine '
+        + 'weakening is what was meant.';
 
     console.warn(message);
 
     return message;
 }
+
+/**
+ * Whether an arm declared `awaitPredicate`.
+ *
+ * The lifecycle asks this before choosing the awaited composition, so a feature
+ * whose arms are all synchronous pays nothing for the capability: the awaited form
+ * returns a promise from every call, which is one extra microtask the caller would
+ * wait on for a verdict that was already decided synchronously.
+ *
+ * The three contracts store their arms differently — `@ensures` and `@invariant` as
+ * one flat list, `@demands` as one conjunction per declaring class — but the question
+ * is the same for all of them. It is a predicate rather than a walk over a list so
+ * that the caller can pass its own array to `.some` (or a group to a nested `.some`)
+ * without first flattening it into a temporary one: an awaited arm in *any* class
+ * puts the whole feature on the awaited path, but reaching that answer does not
+ * require building a combined list to reach it.
+ *
+ * @internal
+ * Exported only because the contract modules live in their own files and import it.
+ */
+export const isAwaitableArm = (entry: { options?: ArmOptions }): boolean =>
+    Boolean(entry.options?.awaitPredicate);
 
 /**
  * Whether every arm is a schema, so no predicate will be shown the subject.

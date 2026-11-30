@@ -375,7 +375,7 @@ interface ContractViolation {
 }
 ```
 
-`@demands` is OR-composed — arms stacked on the feature and arms inherited from a superclass alike — so a failure lists **every** arm that rejected the call, because any of them could have permitted it. `@ensures` and `@invariant` are AND-composed, so a failure lists only the arms that broke.
+`@demands` composes as an OR of ANDs — arms of one class are ANDed and the classes are ORed — so a failure lists **every** arm whose class conjunction could not hold, because any one of them could have admitted the call. `@ensures` and `@invariant` are AND-composed, so a failure lists only the arms that broke.
 
 An `AssertionError` raised by `assert()` itself has no `violation`, and supplies
 none of the fields above. An error the caller's own constructor builds is not an
@@ -420,7 +420,7 @@ Neither setting reaches the feature names, which never needed help. Exclude the 
 
 ### A predicate that throws is a failed predicate
 
-A predicate that throws has answered *no*. It has not withdrawn the other arms, so evaluation continues and a later arm can still permit the call. This is what makes OR-composition hold: a subtype may weaken a precondition, and an arm that throws must not be able to deny a call its sibling allows.
+A predicate that throws has answered *no*. It has not withdrawn the other arms, so evaluation continues and a later arm can still permit the call. This is what makes the cross-class OR hold: a subtype may weaken a precondition, and an arm that throws must not be able to deny a call a sibling class allows.
 
 ```typescript
 class Base extends Contracted {
@@ -915,7 +915,7 @@ The option is the opt-in, not the predicate's shape. Without it an `async` predi
 Awaiting a predicate decides only *when* the verdict arrives, not what it means:
 
 - Only a resolved `true` permits the call. A resolved non-boolean is refused, exactly as a synchronous non-boolean is.
-- A predicate that throws or rejects is a **failed arm**, not an abort. `@demands` is OR-composed, so a sibling arm may still permit the call; the rejection is raised only if every arm fails. `@ensures` is AND-composed, so every arm is still evaluated and the rejection is reported with the others.
+- A predicate that throws or rejects is a **failed arm**, not an abort. Within one class it fails that class's conjunction; across classes a sibling class's conjunction may still permit the call, and the rejection is raised only if every class conjunction fails. `@ensures` is AND-composed, so every arm is still evaluated and the rejection is reported with the others.
 
 The option is refused where nothing could await it: a getter or setter (read or assigned synchronously), a generator or async generator (one boundary per step — awaiting one would make every `next()` asynchronous), `@invariant` (evaluated on every accessor access), and a schema arm (`validate` is synchronous). Each refusal happens where the declaration is written, naming the reason.
 
@@ -1090,9 +1090,14 @@ class Foo extends Contracted {
 
 ### Subcontracting and Demands
 
-`@demands` is **OR-composed**, and the composition covers every arm the feature carries, whatever its source: several declared on one method in the same class, and each arm inherited from a superclass in the chain. They form one list, and the call is permitted if **any** arm in it is satisfied. No arm ever has to hold *as well as* another.
+`@demands` composes in two directions at once, and they are different operations:
 
-Inheriting and overriding weakens the precondition, because the subclass and base class arms are OR-ed together:
+- **Within one class, the arms are ANDed.** Several `@demands` on one method are clauses of a single `require` assertion, and every clause must hold.
+- **Across classes, the classes are ORed.** Each class contributes one conjunction, and satisfying any class's conjunction admits the call.
+
+So the requirement for a feature is `(a1 ∧ a2) ∨ (b1 ∧ b2) …` — a disjunction of conjunctions. This is the rule Design by Contract states: *"An assertion is expressed as one or more assertion clauses which are logically `and`-ed together"*, and only a redefinition's `require else` is *"logically `or`-ed with the original precondition"*.
+
+Inheriting and overriding weakens the precondition, because the subclass and base class conjunctions are OR-ed:
 
 ```typescript
 class Base extends Contracted {
@@ -1107,7 +1112,7 @@ class Sub extends Base {
 // The effective demand for Sub#foo is: (x >= 0) || (x === 42)
 ```
 
-Stacking two arms on one method composes the same way, in the same class:
+Stacking two arms on one method, in the same class, is a **conjunction**:
 
 ```typescript
 class Foo extends Contracted {
@@ -1115,16 +1120,33 @@ class Foo extends Contracted {
     @demands(({ args: [x] }) => x >= 100)
     bar(x: number): number { return x; }
 }
-// The effective demand for Foo#bar is: (x % 2 === 0) || (x >= 100)
+// The effective demand for Foo#bar is: (x % 2 === 0) && (x >= 100)
 ```
 
-A second `@demands` is therefore always a **widening**: `bar(2)` and `bar(150)` are both admitted, and no call that either arm admits is refused. Stacked decorators read as "both must hold" and mean the opposite. To require both conditions, write one arm that conjoins them:
+A second `@demands` in the same class is therefore a **narrowing**: `bar(100)`
+and `bar(102)` are admitted, and `bar(2)` is refused even though the even-arm
+holds. This matches how the decorators read — "both must hold" — and it matches
+`@ensures` and `@invariant`, which AND their same-class arms for the same reason.
+
+A subclass that declares *several* arms therefore contributes one conjunction made
+of them all, OR-ed against the inherited conjunction:
 
 ```typescript
-@demands(({ args: [x] }) => x % 2 === 0 && x >= 100)
+class Base extends Contracted {
+    @demands(({ args: [x] }) => x >= 1000)
+    m(x: number) { /* ... */ }
+}
+
+class Sub extends Base {
+    @demands(({ args: [x] }) => x > 0)
+    @demands(({ args: [x] }) => x < 10)
+    override m(x: number) { /* ... */ }
+}
+// The effective demand for Sub#m is: (x >= 1000) || ((x > 0) && (x < 10))
+// m(1000) and m(5) are admitted; m(50) is not.
 ```
 
-The weakening diagnostic described under [Composition follows variance](#composition-follows-variance) compares an arm against the ones it **inherited**, so a stacked arm in the same class has nothing to be compared with and is reported to no one. A stacked arm intended as a restriction is therefore silent as well as inert, which is why the rule is stated here too.
+The weakening diagnostic described under [Composition follows variance](#composition-follows-variance) compares a class against the ones it **inherited**. An arm stacked in the same class is ANDed, so it takes effect and is not reported; only a subclass class—a new alternative in the OR—is diagnosed.
 
 A demand is called with a `DemandsSubject`: `{ self, args }`. `args` is the
 **argument list** of the invocation, so destructure it inside the parameter:
@@ -1586,28 +1608,28 @@ The option is refused for what it would do rather than for appearing, so
 
 The rules above are the substitution rules, not a convention:
 
-- **`@demands` is contravariant.** A subtype may accept *wider* input, so conditions are OR-composed and any inherited arm satisfies the call. A subtype adding an arm therefore **weakens** the precondition.
-- **`@ensures` and `@invariant` are covariant.** A subtype may promise *narrower* output and must preserve *more* state, so conditions are AND-composed and every arm must hold. A subtype adding an arm therefore **strengthens** the obligation.
+- **`@demands` is contravariant across classes.** A subtype may accept *wider* input than its supertype, so each class's conjunction is OR-ed with the others and any inherited conjunction satisfies the call. A subtype adding a class therefore **weakens** the precondition. Within one class the arms are AND-ed, because they are clauses of one assertion rather than alternatives.
+- **`@ensures` and `@invariant` are covariant.** A subtype may promise *narrower* output and must preserve *more* state, so conditions are AND-composed throughout — across classes as well as within one. A subtype adding an arm therefore **strengthens** the obligation.
 
-A schema arm composes exactly like a predicate arm, which is why no separate decorators exist: the rule belongs to the contract, not to the kind of arm. It also does not depend on where the arm came from. An arm stacked on a feature and an arm inherited from a superclass enter the same list, so two `@demands` on one method are OR-ed exactly as an inherited pair is — see [Subcontracting and Demands](#subcontracting-and-demands) — and two `@ensures` or two `@invariant` arms are AND-ed.
+A schema arm composes exactly like a predicate arm, because the rule belongs to the contract rather than to the kind of arm. Within one class a schema and a predicate are clauses of one conjunction; two `@demands` on one method are AND-ed just as two `@ensures` or two `@invariant` arms are. Across classes, `@demands` conjunctions are OR-ed while `@ensures` and `@invariant` arms are AND-ed.
 
-**A narrowing subtype precondition has no effect, and that is correct.** Writing `@demands(z.number().min(5))` in a subtype does not restrict anything, because OR-composition keeps the inherited arm. A subtype is not permitted to narrow what its supertype accepts, so the runtime refuses to give it that power. TypeScript will not catch the mistake either — **method parameters are bivariant** under `strictFunctionTypes` — so this is a review obligation. Declare input schemas on the base feature.
+**A narrowing subclass precondition has no effect, and that is correct.** Writing `@demands(z.number().min(5))` as the *only* arm of a subtype does not restrict anything, because the subclass conjunction is OR-ed with the inherited one. A subtype is not permitted to narrow what its supertype accepts, so the runtime refuses to give it that power. TypeScript will not catch the mistake either — **method parameters are bivariant** under `strictFunctionTypes` — so this is a review obligation. Declare input schemas on the base feature, or add the clause *alongside* the inherited ones in the base class.
 
 Because that mistake is easy to make and silent, declaring a `@demands` arm on a feature that already has inherited arms **warns** at decoration time, naming the feature and the inherited arm count:
 
 ```text
-@demands on add adds an arm to a precondition that already has 2 inherited arm(s).
-`@demands` is OR-composed, so this arm cannot narrow what the base permits:
-satisfying any inherited arm still allows the call. Move the restriction to the
-base feature, or declare the arm with `allowWeakening` if a genuine weakening is
-what was meant.
+@demands on add adds a class whose precondition is OR-ed with 2 inherited arm(s).
+`@demands` arms are ANDed within a class but ORed across classes, so this class
+cannot narrow what an inherited class admits: satisfying any inherited conjunction
+still allows the call. Put the restriction in the base feature, or declare the arm
+with `allowWeakening` if a genuine weakening is what was meant.
 ```
 
 It warns rather than throws because the arm is always a legal weakening — the defect is the author's model of it, not the declaration. Pass `{ allowWeakening: true }` when the wider precondition is what you meant.
 
-The warning is issued once per feature however many arms the class declares, since it describes the feature rather than any one arm.
+The warning is issued once per feature however many arms the class declares, since it describes the feature rather than any one arm. An arm stacked in the **same** class is not diagnosed at all: it is ANDed, so it narrows as written.
 
-`allowWeakening` is refused on `@ensures` and `@invariant`. It suppresses a diagnostic about OR-composition, which only a precondition has, so on an AND-composed contract it would be a declaration that could never do anything. This is the same rule `normalize` and `onViolation` follow: an option that cannot act is a mistake about which contract the declaration belongs to.
+`allowWeakening` is refused on `@ensures` and `@invariant`. It suppresses a diagnostic about the cross-class OR of preconditions, which only `@demands` has, so on an AND-composed contract it would be a declaration that could never do anything. This is the same rule `normalize` and `onViolation` follow: an option that cannot act is a mistake about which contract the declaration belongs to.
 
 **This asymmetry is `@demands`-only.** An `@ensures` arm on a subclass is AND-composed, so it genuinely strengthens the obligation and takes effect:
 
@@ -1626,7 +1648,7 @@ Base.new().m();   // 5
 Sub.new().m();    // @ensures failed: the base arm passes, the subclass arm does not
 ```
 
-`@invariant` behaves like `@ensures`: it is AND-composed and covariant. Only a precondition is contravariant, which is why only a precondition has an arm that cannot narrow.
+`@invariant` behaves like `@ensures`: it is AND-composed and covariant. Only a precondition is contravariant across classes, which is why only a precondition has an arm that cannot narrow *across the class boundary*. A `@demands` arm stacked in the same class is ANDed and does narrow; a `@demands` arm added in a subclass is OR-ed with the inherited conjunction and cannot.
 
 ### Failure reporting
 
@@ -1657,8 +1679,8 @@ Reported: 0.zip: Invalid string: must match pattern /^\d{5}$/.
 rename(name: string): void { /* receives the trimmed name */ }
 ```
 
-- **`@demands`** is OR-composed, so the **first passing arm** decides the normalized value. That is deterministic and matches evaluation order.
-- **`@ensures`** is AND-composed, so two normalizing arms would disagree about what the caller receives. That is refused at decoration time rather than resolved arbitrarily.
+- **`@demands`** composes in two steps: within one class the arms are ANDed into one conjunction, so a normalizing arm governs the arguments that class admits; across classes the conjunctions are ORed, and the first class conjunction that admits the call decides the normalized value. At most one arm per class may normalize, so a conjunction has a single value to agree on — declared twice in one class, the arms are refused rather than resolved arbitrarily.
+- **`@ensures`** is AND-composed throughout, so two normalizing arms would disagree about what the caller receives. That is refused at decoration time rather than resolved arbitrarily.
 
 Off by default: without `normalize`, a schema only reports a verdict.
 
@@ -1705,15 +1727,27 @@ class Repository extends Contracted {
 const metadata = getContractMetadata(Repository);
 
 metadata.invariants;                  // every class-level arm
-metadata.demands['read'].length;     // 1: the arms declared for `read`
+metadata.demands['read'].length;     // 1: the conjunctions declared for `read`, one per class
+metadata.demands['read'][0].arms;    // the arms in that class's conjunction
 getFeatureContracts(Repository, 'read').demands.length;  // 1
 ```
 
 The lists are already **effective**: a subclass's record contains its own
 declarations and the inherited ones, so there is no prototype chain to walk. The
-order is the evaluation order — inherited arms first, then the class's own, and
+order is the evaluation order — inherited classes first, then the class's own, and
 within one class in **reverse source order**, because decorators evaluate
 bottom-up.
+
+A precondition is stored as the composition the runtime evaluates — a disjunction of
+conjunctions — so `demands` is a list of **groups**, one per class that declared an
+arm. Every arm in a group must hold, and the call is admitted when any group does:
+
+```typescript
+const { demands: groups } = getFeatureContracts(Sub, 'withdraw');
+
+groups.map(group => group.arms.length);  // e.g. [2, 1]: the base requires both, the subclass one
+groups[0].arms[0].arm;                   // the first arm the consumer declared for the base
+```
 
 A class that declares nothing has no record at all, so both accessors report empty
 lists rather than `undefined`.
@@ -1746,9 +1780,12 @@ plausible until `validate` accepts it.
 
 The shape of `ContractMetadata` and `FeatureContracts` is stable for the major
 version: fields may be added, but an existing field will not change meaning
-without one. The *arms* are whatever you declared — a predicate, a schema, and the
-options passed alongside it — so their identity is preserved and comparing an arm
-against the one you wrote works.
+without one. A precondition's `demands` is the composition the runtime evaluates —
+conjunctions grouped by declaring class — and each arm within a group is whatever
+you declared: a predicate, a schema, and the options passed alongside it. An arm
+keeps its identity, so comparing it against the one you wrote works. The class tag
+that decides the grouping is internal, so neither it nor the class it names appears
+in a `DemandsGroup` or its `RegisteredDemands` entries.
 
 ## Contracts and your test suite
 

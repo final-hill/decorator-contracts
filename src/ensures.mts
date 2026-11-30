@@ -3,7 +3,8 @@ import { contractsEnabled, Contracted } from './Contracted.mjs';
 import { classNameOf } from './name.mjs';
 import { assertAwaitableFeature, assertFeatureContractTarget } from './decorator.mjs';
 import {
-    failureLog, assertAwaitableArm, assertNormalizable, assertNotWeakenable, assertViolationFactory, describeArm,
+    failureLog, isAwaitableArm, assertAwaitableArm, assertNormalizable, assertNotWeakenable, assertViolationFactory,
+    describeArm,
     evaluateArm, evaluateArmAsync, selectViolationFactory, type ArmFailures,
     type Admissibility, type ArmOptions, type ArmSubjects, type FailureLog,
 } from './admissibility.mjs';
@@ -265,7 +266,10 @@ export function assertEnsures(
 
     const label = () => `${classNameOf(Class)}.${String(propertyKey)}`;
 
-    const failures = failureLog();
+    const failures = failureLog(),
+        // Every arm is shown the same result — the AND-composition rule depends on
+        // it — so the subject is built once for the call rather than once per arm.
+        subjects = ensuresSubjects(instance, args, old, oldArgs, result);
 
     let normalized = result;
 
@@ -275,7 +279,7 @@ export function assertEnsures(
 
         normalized = foldOutcome(failures, index, evaluateArm(
             entry.arm,
-            ensuresSubjects(instance, args, old, oldArgs, result),
+            subjects,
             '@ensures',
             label,
             index,
@@ -305,7 +309,7 @@ export function assertEnsures(
 export function ensuresAwaitable(instance: Contracted, propertyKey: PropertyKey): boolean {
     const Class = instance.constructor as typeof Contracted;
 
-    return (Class[Symbol.metadata]?.ensures?.[propertyKey] ?? NO_ARMS).some(entry => entry.options?.awaitPredicate);
+    return (Class[Symbol.metadata]?.ensures?.[propertyKey] ?? NO_ARMS).some(isAwaitableArm);
 }
 
 /**
@@ -341,7 +345,10 @@ export async function assertEnsuresAsync(
     if (es.length === 0) return result;
 
     const label = () => `${classNameOf(Class)}.${String(propertyKey)}`,
-        failures = failureLog();
+        failures = failureLog(),
+        // Built once, for the same reason as the synchronous walk: the result is
+        // fixed for the call, so every arm observes one subject.
+        subjects = ensuresSubjects(instance, args, old, oldArgs, result);
 
     let normalized = result;
 
@@ -350,7 +357,7 @@ export async function assertEnsuresAsync(
 
         normalized = foldOutcome(failures, index, await evaluateArmAsync(
             entry.arm,
-            ensuresSubjects(instance, args, old, oldArgs, result),
+            subjects,
             '@ensures',
             label,
             index,
