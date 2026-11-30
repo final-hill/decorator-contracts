@@ -37,6 +37,21 @@ describe('README subtyping examples', () => {
         nodeAssert.throws(() => sub.foo(-1), AssertionError, 'neither arm');
     });
 
+    class StackedD extends Contracted {
+        @demands(({ args: [x] }: DemandsSubject<Contracted, [number]>) => x % 2 === 0)
+        @demands(({ args: [x] }: DemandsSubject<Contracted, [number]>) => x >= 100)
+        bar(x: number): number { return x; }
+    }
+
+    test('stacked demands are OR-ed too: a second arm widens, it does not require both', () => {
+        const stacked = StackedD.new();
+
+        nodeAssert.strictEqual(stacked.bar(2), 2, 'even arm alone');
+        nodeAssert.strictEqual(stacked.bar(150), 150, 'large arm alone');
+        nodeAssert.throws(() => stacked.bar(3), AssertionError, 'neither arm');
+        nodeAssert.throws(() => stacked.bar(99), AssertionError, 'neither arm');
+    });
+
     class BaseE extends Contracted {
         @ensures(({ args: [x] }: EnsuresSubject<Contracted, [number], unknown>) => x >= 0)
         foo(x: number): number { return x; }

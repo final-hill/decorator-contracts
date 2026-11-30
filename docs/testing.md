@@ -178,7 +178,7 @@ invariant runs once during construction, so reset any evaluation counter afterwa
 
 | Technique | Works? |
 | --- | --- |
-| Subclass override | **yes** — the sanctioned seam; a base `@demands` still applies to the override |
+| Subclass override | **yes** — the sanctioned seam; the override's `@demands` is OR-ed with the base's, so the double admits whatever either arm permits |
 | Subclass that records, then calls `super` | **yes** — a spy |
 | Patch the prototype | yes, because the prototype is not proxied |
 | `Object.defineProperty(instance, 'publicMethod', …)` | **no** — refused by the encapsulation rule |
