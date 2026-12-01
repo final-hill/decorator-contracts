@@ -124,6 +124,33 @@ const planSection = localPlans.length
     : '## Local plans\n\n(none found in `_docs/`)'
 
 /**
+ * The PBI's comment thread, oldest first.
+ *
+ * The requirement is the issue body, but a decision recorded after it was filed
+ * is still the requirement: a maintainer answering a question in the thread, or
+ * a design note agreeing to a narrower shape than the body asked for, changes
+ * what the change set must satisfy. Omitting the thread makes the review audit
+ * the first message and miss every later amendment.
+ *
+ * The body is included in full and the thread is not truncated — a review that
+ * silently saw half a decision would mark criteria it never read.
+ */
+const commentSection = (comments) => comments.length === 0
+    ? '## Comments\n\n(none)'
+    : [
+        '## Comments',
+        '',
+        'Decisions recorded after the issue was filed are part of the requirement.',
+        '',
+        ...comments.map((comment, index) => [
+            `### Comment ${index + 1} — ${comment.author?.login ?? 'unknown'}, ${comment.createdAt ?? 'undated'}`,
+            '',
+            comment.body ?? '(empty)',
+            ''
+        ].join('\n'))
+    ].join('\n')
+
+/**
  * Write the document to the file, and print only a short status line. The
  * document itself never reaches stdout: a PBI body plus its plan runs to tens of
  * kilobytes, which would flood the chat and the review's context.
@@ -170,7 +197,7 @@ const scopes = [...scopeLine.matchAll(/'([^']+)'/g)].map((match) => match[1])
 const hasScope = scopes.includes(REQUIRED_SCOPE)
 
 const issueResult = auth.ok
-    ? run('gh', ['issue', 'view', issueNumber, '--json', 'number,title,body,labels,state,url'])
+    ? run('gh', ['issue', 'view', issueNumber, '--json', 'number,title,body,labels,state,url,comments'])
     : { ok: false, out: '', err: '' }
 
 const target = out ?? join(mkdtempSync(join(tmpdir(), 'pr-review-')), 'spec.md')
@@ -187,7 +214,8 @@ const header = [
 
 if (issueResult.ok) {
     const issue = JSON.parse(issueResult.out)
-    const labels = (issue.labels ?? []).map((label) => label.name).join(', ') || '(none)'
+    const labels = (issue.labels ?? []).map((label) => label.name).join(', ') || '(none)',
+        comments = commentSection(issue.comments ?? [])
     const body = [
         header.join('\n'),
         `## PBI #${issue.number}`,
@@ -203,6 +231,7 @@ if (issueResult.ok) {
         issue.body ?? '(empty body)',
         '',
         planSection,
+        comments,
         ''
     ].join('\n')
     emit(body, target, `Fetched PBI #${issueNumber}.\n`)

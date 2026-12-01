@@ -13,7 +13,7 @@ Two lenses, and they answer different questions. Keep them apart, because
 conflating them produces findings that are wrong for their own frame:
 
 | Lens | Question | Passes |
-|---|---|---|
+| --- | --- | --- |
 | **Senior engineer** | Is this code correct, consistent, and well-factored? | A, A′, B through F, C′ |
 | **Library API designer** | Is this the right contract to publish, and does it hold as consumers use it? | G |
 | **Experimenter** | Does the evidence bear the claim being made from it? | H |
@@ -49,7 +49,6 @@ would tell you to look for:
 - **The library proxies other people's classes.** It cannot assume anything
   about what a consumer's body does, which subclass it is, or what bundler
   compiled it. Anything that depends on such an assumption is a finding.
-
 
 ## Ground Rules
 
@@ -148,7 +147,7 @@ only when the default branch point is wrong.
 What the modes mean:
 
 | State | Mode | Review |
-|---|---|---|
+| --- | --- | --- |
 | Uncommitted or untracked work | `worktree only` | The ordinary pre-commit case. Untracked files are new code; read them as carefully as the diff. |
 | Commits on a branch, PR open or not | `branch + worktree` | Both layers. A commit made halfway through the task is still part of the change set. |
 | Detached or shallow clone | any | The script falls back through `origin/HEAD`, `origin/master`, `master`, `origin/main`, `main`. |
@@ -184,7 +183,7 @@ The reference is recovered strongest-signal-first, all before anything is pushed
 **The script's exit code is the instruction:**
 
 | Exit | Meaning | What you do |
-|---|---|---|
+| --- | --- | --- |
 | `0` | The PBI was fetched | Read the file. Its numbered decisions (D1, D1a, D2) and acceptance criteria are the review's checklist. |
 | `1` | No reference was found | Review for correctness only. |
 | `2` | A reference was found but the PBI could not be fetched | **Tell the user, prominently, what to run.** Then review for correctness only. |
@@ -197,6 +196,18 @@ user needs to know that the review is weaker than it looks.
 Whatever the exit code, write the decisions down as a list **before** reviewing,
 and cite them by ID in the findings. That lets the author check your work against
 the requirement rather than against your opinion.
+
+**The comment thread is part of the spec.** The script fetches the issue's
+comments and appends them under `## Comments`. A decision recorded after the
+issue was filed is still the requirement: a maintainer answering a scoping
+question, or agreeing to a narrower shape than the body asked for, changes what
+the change set must satisfy. Audit the body **and** the thread — a criterion the
+body states and a comment narrows is the comment's version. The recorded case:
+an issue asked for one contract on one feature kind, the review comment scoped it
+further and accepted a second feature kind for consistency, and the change set
+that shipped satisfied the comment rather than the body. A review that reads only
+the body reports scope drift that the thread had already authorised, and misses
+the constraints the thread added.
 
 If a local plan or design note exists, the script lists its path rather than
 inlining it. Read it; it may carry the design rationale the issue omits, but see
@@ -354,7 +365,7 @@ time from `references/passes.md` — its heading is the pass number and name, so
 it in the order below and do not read ahead.
 
 | Pass | Asks |
-|---|---|
+| --- | --- |
 | **B** — re-entrancy, trap interaction, lifecycle | *What does this change newly make TRUE, and what ENFORCES it?* What happens on the second call, when the body rejects, when it yields? |
 | **C** — spec conformance | Is every path that can produce a criterion's outcome correct — not only the path the spec describes? Cite the decision ID. |
 | **C′** — test adequacy | Can the assertion fail, does the fixture reach the branch, and was **each** independently-variable input mutated? |

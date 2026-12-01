@@ -84,17 +84,17 @@ export function assertFeatureContractTarget(contract: string, feature: unknown, 
 /**
  * Rejects `awaitPredicate` on a feature whose boundary cannot await it.
  *
- * The option moves a precondition's verdict to a microtask, which is only sound
- * where the feature's own result is already behind a promise: an `async` body is
- * awaited before its exit checks run, so awaiting its entry checks moves nothing
- * the caller could observe. The other three boundaries cannot absorb the wait.
+ * The option moves a contract's verdict to a microtask, which is only sound where
+ * the feature's own result is already behind a promise: an `async` body is awaited
+ * before its exit checks run, and an async generator's `next()` returns a promise, so
+ * an awaited verdict occupies a boundary the caller is already waiting on. The other
+ * boundaries cannot absorb the wait.
  *
  * - A getter or setter is an accessor. Its caller reads or assigns synchronously,
  *   so there is no promise to attach a pending verdict to.
- * - A generator hands the caller an iterator and runs nothing until it is
- *   resumed. Its contracts bracket a *step*, and awaiting one would make every
- *   `next()` asynchronous — a different protocol, not a slower check.
- * - An async generator has the same per-step boundary.
+ * - A sync generator's `next()` returns `{ value, done }` with nothing to await, so
+ *   an awaited verdict would make every step asynchronous — a different protocol,
+ *   not a slower check.
  *
  * Each case is refused where it is written, with the reason, rather than accepted
  * and then ignored by a lifecycle that cannot honour it. The element is the
@@ -123,14 +123,15 @@ export function assertAwaitableFeature(
 
     const kind = featureKindOf(element as (...args: any[]) => unknown);
 
-    if (kind === 'async') return;
+    if (kind === 'async' || kind === 'async-generator') return;
 
-    const reason = kind === 'generator' || kind === 'async-generator'
-        ? 'a generator has one contract boundary per step, and awaiting a step would make every `next()` asynchronous rather than merely slower'
+    const reason = kind === 'generator'
+        ? 'a sync generator\'s `next()` returns `{ value, done }` synchronously, so an awaited verdict would '
+            + 'change the protocol rather than only the timing'
         : 'a synchronous feature has evaluated its contracts by the time the verdict could settle';
 
     throw new TypeError(
         `${contract} cannot declare awaitPredicate on this feature: ${reason}. `
-        + 'The option is available on an `async` method only.',
+        + 'The option is available on an `async` method or an `async` generator.',
     );
 }

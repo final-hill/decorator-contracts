@@ -191,15 +191,17 @@ quietly become something the class is not.
 
 ## Async
 
-A failed precondition on an `async` feature throws **synchronously**; it is not a
-rejection, because no body was entered. So `await nodeAssert.rejects(...)` fails with
-*"expected a rejection"* for a `@demands` violation, while a `@rescue`d body failure is
-a genuine rejection.
+A failed precondition on an `async` feature reaches the caller as a **rejection**, not
+a synchronous throw, because no body was entered and an `async` function never throws
+synchronously. Adding a contract therefore cannot change how a failure is observed:
 
 ```typescript
-nodeAssert.throws(() => service.run(-1), AssertionError);          // @demands
+await nodeAssert.rejects(() => service.run(-1), AssertionError);  // @demands
 await nodeAssert.rejects(() => service.run(-1), AssertionError);  // a body failure
 ```
+
+The two are told apart by `violation.contract` — `'@demands'` for the first — rather
+than by which assertion sees them.
 
 A rejected `async` body has no value to describe, so `@ensures` does not run for it.
 The rejection reaches the caller, or a `@rescue` if one is declared.
