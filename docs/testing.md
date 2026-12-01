@@ -204,6 +204,46 @@ await nodeAssert.rejects(() => service.run(-1), AssertionError);  // a body fail
 A rejected `async` body has no value to describe, so `@ensures` does not run for it.
 The rejection reaches the caller, or a `@rescue` if one is declared.
 
+An `async` predicate declared with `awaitPredicate` is awaited, so its failure is a
+rejection too. An `onViolation` factory still decides the error, and it runs after the
+await settles:
+
+```typescript
+const refused = await (service.run('absent') as Promise<unknown>).then(
+    () => nodeAssert.fail('expected the call to reject'),
+    (error: unknown) => error,
+);
+nodeAssert.ok(refused instanceof NotFoundException);
+```
+
+## Classifying a refusal a predicate threw
+
+`violation.thrown` holds `"<Name>: <message>"` strings — plain data, so a violation
+can be logged and serialised. When a handler must answer with a **different error type
+per refusal**, the class is what separates them and the description has dropped it, so
+the factory is given the values themselves as `thrownValues`, aligned with
+`thrownIndices`:
+
+```typescript
+@demands(async ({ args: [id] }) => resolve(id), {
+    awaitPredicate: true,
+    onViolation: (_violation, thrownValues) => {
+        for (const refusal of thrownValues) {
+            if (refusal instanceof NotFoundException) return refusal;
+            if (refusal instanceof MismatchException) return refusal;
+        }
+
+        // Nothing was thrown, so the arm answered `false`.
+        return new InvalidWorkflowStateException('not workable');
+    },
+})
+```
+
+`thrownValues` is empty when no arm threw, and `violation.thrownIndices` is absent in
+that case, so test `thrownValues.length` rather than iterating the record's optional
+field. Match on `instanceof` rather than on message text: a message is wording, and a
+build or a locale can change it.
+
 ## Enumerating the contracts
 
 `getContractMetadata` and `getFeatureContracts` report the arms that apply to a class
