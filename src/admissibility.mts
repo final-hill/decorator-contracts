@@ -299,7 +299,10 @@ export const assertAwaitableArm = (arm: unknown, contract: string, options: ArmO
  * can see the other.
  *
  * Every other boundary keeps both options working together, because its arguments are
- * not fixed before a verdict can settle.
+ * not fixed before a verdict can settle. That includes a method the feature replaced: a
+ * subclass may redeclare an inherited `async` method as a generator, and the arms it
+ * inherited then belong to a boundary whose arguments nothing can replace. The kind is
+ * therefore read at the call as well as at the declaration.
  *
  * @param contract - The contract name, for the message.
  * @param generator - Whether the decorated feature is a generator.

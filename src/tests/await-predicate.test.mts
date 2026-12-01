@@ -558,21 +558,29 @@ describe('An awaited predicate on an async generator', () => {
             nodeAssert.equal(bodyRuns, 0, 'the body never ran');
         });
 
-        test('`return()` as the first call still enforces the precondition', async () => {
-            let evaluations = 0;
+        // Both operations end a traversal without producing a value, so both must meet
+        // the call's precondition first. `throw` is the one that can be missed: forwarding
+        // its argument straight to the native iterator would surface the body's own error
+        // and skip the contract.
+        for (const [operation, call] of [
+            ['return', (iterator: any) => iterator.return(0)],
+            ['throw', (iterator: any) => iterator.throw(new Error('boom'))],
+        ] as const) {
+            test(`${operation}() as the first call still enforces the precondition`, async () => {
+                let evaluations = 0;
 
-            @invariant(() => true)
-            class Stream extends Contracted {
-                @demands(async () => { evaluations++; return false; }, { awaitPredicate: true })
-                async *gen(): AsyncGenerator<number> { yield 1; }
-            }
+                @invariant(() => true)
+                class Stream extends Contracted {
+                    @demands(async () => { evaluations++; return false; }, { awaitPredicate: true })
+                    async *gen(): AsyncGenerator<number> { yield 1; }
+                }
 
-            await nodeAssert.rejects(
-                () => (Stream.new() as Stream).gen().return(0),
-                { name: 'AssertionError' },
-            );
-            nodeAssert.equal(evaluations, 1, 'the call was checked before the traversal ended');
-        });
+                const error = await rejection(() => call((Stream.new() as Stream).gen()));
+
+                nodeAssert.equal(error?.name, 'AssertionError', 'the contract failed, not the body');
+                nodeAssert.equal(evaluations, 1, 'the call was checked before the traversal ended');
+            });
+        }
 
         test('an injected value re-enters the awaited precondition', async () => {
             const seen: number[] = [];
@@ -736,6 +744,110 @@ describe('An awaited predicate on an async generator', () => {
 
             return Stream;
         }, /declares both awaitPredicate and normalize/);
+    });
+
+    test('overlapping requests are answered in the order they were issued', async () => {
+        // The checks can each suspend, so two calls issued before the first settles
+        // would otherwise interleave. A native async iterator advances synchronously on
+        // `next()`, so its answers follow the request order; the wrapper must keep that.
+        const seen: string[] = [];
+        let release: () => void = () => { };
+
+        @invariant(() => true)
+        class Stream extends Contracted {
+            @demands(async ({ args: [first] }) => {
+                seen.push(`check:${first}`);
+
+                if (first === 1) await new Promise<void>(resolve => { release = resolve; });
+
+                return true;
+            }, { awaitPredicate: true })
+            async *gen(first: number): AsyncGenerator<unknown> { yield first; yield 'second'; }
+        }
+
+        const iterator = (Stream.new() as Stream).gen(1);
+        const first = iterator.next();
+
+        // Issued while the first is parked inside its precondition.
+        const second = iterator.next(2);
+
+        release();
+
+        nodeAssert.deepEqual(await first, { value: 1, done: false });
+        nodeAssert.deepEqual(await second, { value: 'second', done: false });
+        nodeAssert.deepEqual(seen, ['check:1', 'check:2'], 'the second verdict waits for the first');
+    });
+
+    test('a rejected request does not poison the ones behind it', async () => {
+        @invariant(() => true)
+        class Stream extends Contracted {
+            @demands(async ({ args: [count] }) => count > 0, { awaitPredicate: true })
+            async *gen(count: number): AsyncGenerator<number> { yield count; }
+        }
+
+        const iterator = (Stream.new() as Stream).gen(-1),
+            failing = iterator.next(),
+            queued = iterator.next();
+
+        await nodeAssert.rejects(() => failing, { name: 'AssertionError' });
+        await nodeAssert.rejects(() => queued, { name: 'AssertionError' }, 'the next request meets the same precondition');
+    });
+
+    test('a normalized postcondition replaces the yielded value', async () => {
+        const tagged = schema<unknown>(value => ({ value: `v:${String(value)}` }));
+
+        @invariant(() => true)
+        class Stream extends Contracted {
+            @ensures(async () => true, { awaitPredicate: true })
+            @ensures(tagged, { normalize: true })
+            async *gen(): AsyncGenerator<number> { yield 7; }
+        }
+
+        nodeAssert.deepEqual(await (Stream.new() as Stream).gen().next(), { value: 'v:7', done: false });
+    });
+
+    test('an inherited normalization is refused when the feature became a generator', async () => {
+        const tagged = schema<[number]>(value => ({ value: [Math.abs((value as [number])[0])] }));
+
+        // The base declares the pair on an `async` method, where both options act. The
+        // subclass redeclares the feature as a generator without an arm of its own, so
+        // only the call site can see that the arguments are no longer replaceable.
+        class Base extends Contracted {
+            @demands(async () => true, { awaitPredicate: true })
+            @demands(tagged, { normalize: true })
+            async m(n: number): Promise<any> { return n; }
+        }
+
+        class Derived extends Base {
+            override async *m(n: number): any { yield n; }
+        }
+
+        // The call returns the iterator, so the refusal is a throw from it: there is no
+        // promise a caller could reject.
+        nodeAssert.throws(
+            () => (Derived.new() as Derived).m(-5),
+            /declares both awaitPredicate and normalize/,
+        );
+    });
+
+    test('an instance invalidated between the call and the first resume is repaired first', async () => {
+        const state = { valid: true };
+        let rescued = 0;
+
+        @invariant(() => state.valid)
+        class Stream extends Contracted {
+            @rescue(({ args, retry }) => { rescued++; state.valid = true; retry(...args); })
+            @demands(async () => true, { awaitPredicate: true })
+            async *gen(): AsyncGenerator<number> { yield 1; }
+        }
+
+        const stream = Stream.new() as Stream;
+
+        // Broken after the call, before the step that decides the precondition.
+        state.valid = false;
+
+        nodeAssert.deepEqual(await stream.gen().next(), { value: 1, done: false });
+        nodeAssert.equal(rescued, 1, 'the handler repaired the instance the step would judge');
     });
 
     test('a failing entry invariant still reaches `@rescue`, as it does on every other boundary', async () => {
