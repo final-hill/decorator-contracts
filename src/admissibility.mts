@@ -152,12 +152,20 @@ export interface ArmOptions {
      * boundary is a promise keeps that rule intact — the check moves to the same
      * microtask the exit checks already occupy.
      *
-     * Only an `async` method qualifies. A synchronous feature has evaluated its
-     * contracts by the time a promise could settle; a generator hands the caller an
-     * iterator rather than a promise; and `@invariant` runs on every accessor read
-     * and write, where nothing can be awaited. Each of those refuses the option
-     * where it is written, and a schema arm refuses it too because `validate` is
-     * synchronous.
+     * An `async` method and an `async` generator qualify. The method's whole body is
+     * behind its promise, and an async generator's `next()` is a promise too, so the
+     * `@ensures` of a step is awaited in the step that delivers it and its
+     * `@demands` is awaited in the first step, which is where a `@demands` runs
+     * anyway. A synchronous feature has evaluated its contracts by the time a promise
+     * could settle, a sync generator's `next()` returns `{ value, done }` with nothing
+     * to await, and `@invariant` runs on every accessor read and write. Each of those
+     * refuses the option where it is written, and a schema arm refuses it too because
+     * `validate` is synchronous.
+     *
+     * On a generator kind the option is refused alongside `normalize` on `@demands`:
+     * the generator object is created from the arguments the call received, so a
+     * verdict that settles after the call has no body left to hand a replacement
+     * argument list to.
      *
      * A rejected predicate is a failed arm, exactly as a throwing predicate is: the
      * rejection is recorded and composition continues, so a sibling `@demands` arm
@@ -166,7 +174,9 @@ export interface ArmOptions {
      *
      * The cost is a window: the instance stays reachable across one more await
      * boundary between the precondition and the body, so a concurrent caller can
-     * observe it in the state the precondition just approved.
+     * observe it in the state the precondition just approved. An async generator
+     * widens the same window to the first resumption, because the call returns before
+     * the precondition has settled.
      */
     awaitPredicate?: boolean;
 }
@@ -271,6 +281,49 @@ export const assertAwaitableArm = (arm: unknown, contract: string, options: ArmO
     throw new TypeError(
         `${contract} cannot declare awaitPredicate on a schema arm: \`validate\` is evaluated synchronously, so `
         + 'there is no verdict to await.',
+    );
+}
+
+/**
+ * Rejects `awaitPredicate` beside `normalize` on a generator's precondition.
+ *
+ * A generator's `@demands` is evaluated after the generator object has been created,
+ * because the call cannot produce the object and a settled verdict at the same time.
+ * A normalizing arm replaces the arguments the body receives, which the object has
+ * already been created from, so the replacement would have nowhere to go while both
+ * declarations said it was in force.
+ *
+ * The merge across classes is not visible from one decorator, so the refusal is made
+ * against the merged arms rather than the declaration being read: a class may declare
+ * `awaitPredicate` where an ancestor declared `normalize`, and neither decorator alone
+ * can see the other.
+ *
+ * Every other boundary keeps both options working together, because its arguments are
+ * not fixed before a verdict can settle. That includes a method the feature replaced: a
+ * subclass may redeclare an inherited `async` method as a generator, and the arms it
+ * inherited then belong to a boundary whose arguments nothing can replace. The kind is
+ * therefore read at the call as well as at the declaration.
+ *
+ * @param contract - The contract name, for the message.
+ * @param generator - Whether the decorated feature is a generator.
+ * @param awaiting - Whether any arm the feature evaluates declared `awaitPredicate`.
+ * @param normalizing - Whether any arm the feature evaluates declared `normalize`.
+ * @param label - The feature, for the message.
+ * @throws {TypeError} If a generator declares both options on one feature.
+ */
+export const assertAwaitableNormalization = (
+    contract: string,
+    generator: boolean,
+    awaiting: boolean,
+    normalizing: boolean,
+    label: string,
+): void => {
+    if (!generator || !awaiting || !normalizing) return;
+
+    throw new TypeError(
+        `${contract} on ${label} declares both awaitPredicate and normalize: a generator's arguments are fixed `
+        + 'when the generator object is created, so an awaited verdict cannot replace them. Declare the arm on '
+        + 'an `async` method if the value must be normalized, or drop one of the options.',
     );
 }
 
@@ -743,16 +796,17 @@ const evaluatePredicate = (
         return { ok: false, thrown };
     }
 
-    // The arm may declare `awaitPredicate` on a feature that is not `async`: a
-    // subclass can override an async feature with a synchronous one while the
-    // metadata record still carries the inherited arm. Nothing at this boundary can
-    // wait, so the verdict is named for what it is rather than reported as a
-    // predicate that forgot to return a boolean.
+    // The arm may declare `awaitPredicate` on a feature whose boundary cannot wait:
+    // a subclass can replace an `async` feature with a synchronous one, or an async
+    // generator with a sync one, while the metadata record still carries the
+    // inherited arm. Nothing at this boundary can await the verdict, so it is named
+    // for what it is rather than reported as a predicate that forgot to return a
+    // boolean.
     if (options?.awaitPredicate && typeof (verdict as { then?: unknown } | null)?.then === 'function')
         throw new TypeError(
             `${contract} predicate #${index + 1} for ${label()} declared awaitPredicate but returned a Promise, `
-            + 'and the feature it guards is not `async`, so nothing can await it. Declare the feature `async`, '
-            + 'or drop the option.',
+            + 'and the feature it guards is synchronous, so nothing can await it. Declare the feature `async` '
+            + 'or an `async` generator, or drop the option.',
         );
 
     // The verdict is validated outside the guard, because a non-boolean return is a

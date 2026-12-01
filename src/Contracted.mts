@@ -1,8 +1,8 @@
 import { AssertionError } from './AssertionError.mjs';
-import { observesNoSubject } from './admissibility.mjs';
+import { assertAwaitableNormalization, isAwaitableArm, observesNoSubject } from './admissibility.mjs';
 import { installInspect } from './inspect.mjs';
 import { assertInvariants } from './invariant.mjs';
-import { assertDemands, assertDemandsAsync, demandsAwaitable } from './demands.mjs';
+import { assertDemands, assertDemandsAsync, demandsAwaitable, type DemandsGroup } from './demands.mjs';
 import { assertEnsures, assertEnsuresAsync, ensuresAwaitable, type RegisteredEnsures } from './ensures.mjs';
 import { classNameOf } from './name.mjs';
 import { featureKindOf, type FeatureKind } from './feature-kind.mjs';
@@ -882,6 +882,15 @@ async function runAsyncLifecycle(
  * because `for...of` iterates with `next()` and would otherwise re-enter the
  * precondition with `undefined` and fail it.
  *
+ * An async generator's boundaries are promises, so its contracts may be awaited
+ * where a sync generator's cannot. A postcondition an arm declared awaitable is
+ * awaited in the step that delivers the value, and a precondition an arm declared
+ * awaitable is decided by the first step instead of at the call — the call returns
+ * the generator object, which cannot also be a promise for a verdict. A rejection
+ * from either is a failed contract, reported by the step that raised it, and the
+ * precondition's stays outside the rescuable scope for the reason the synchronous
+ * one does.
+ *
  * `@rescue` is the outer scope, as it is for an `async` feature: it covers a
  * throw that escapes a step, and `retry` restarts the traversal. Rescuing a
  * single step would require resuming a generator that has already been consumed,
@@ -897,7 +906,12 @@ function runGeneratorLifecycle(
 ): any {
     const Class = target.constructor as typeof Contracted,
         es = (Class[Symbol.metadata]?.ensures?.[prop] ?? []) as readonly RegisteredEnsures[],
-        hasEnsures = es.length > 0;
+        hasEnsures = es.length > 0,
+        // Resolved once, as in the async lifecycle: the record is fixed for the class,
+        // so whether an arm asked to be awaited cannot change during a traversal. Both
+        // report false for a feature with no arms, so neither needs a separate check.
+        awaitDemands = kind === 'async-generator' && demandsAwaitable(target, prop),
+        awaitEnsures = ensuresAwaitable(target, prop);
 
     /*
      * A generator has a boundary per *step*, not one per call. Calling the
@@ -911,6 +925,14 @@ function runGeneratorLifecycle(
      *     segment -> body to the next yield
      *     next()  -> @ensures, @invariant          the yielded value and state
      *
+     * A precondition an arm declared awaitable moves to the first `next()`, which
+     * is the entry of the step whose body it guards:
+     *
+     *     call    -> @invariant
+     *     next()  -> await @demands, @invariant    the call arguments are `P`
+     *     segment -> body to the next yield
+     *     next()  -> await @ensures, @invariant    the yielded value and state
+     *
      * This is the sandwich in `docs/order-of-assertions.png` applied once per
      * step, and it gives the invariant the same guarantee it has elsewhere: no
      * public interaction leaves the object invalid. That matters more here than
@@ -919,6 +941,10 @@ function runGeneratorLifecycle(
      * only at completion would leave the object knowingly invalid for the whole
      * traversal, and would never check at all if the iterator were abandoned.
      */
+
+    // Resolves once the last request for this traversal has been answered. Absent
+    // while no request is in flight, so the first one starts synchronously.
+    let inFlight: Promise<unknown> | undefined;
 
     // The iterator in play. A `@rescue` that retries replaces it.
     let iterator: any,
@@ -956,20 +982,103 @@ function runGeneratorLifecycle(
     };
 
     /**
+     * Runs the entry contracts for a step whose precondition may be awaited.
+     *
+     * The entry invariant and the call's precondition are decided by {@link runStep}
+     * before this runs, so what remains is `@invariant` for the step and, when a value
+     * was injected with `next(value)`, the precondition that describes it.
+     *
+     * A value injected with `next(value)` is composed with the awaited form, because
+     * the feature is on this path only when an arm asked to be awaited. An arm that
+     * answers synchronously still settles immediately; the walk awaits its value,
+     * which for a plain boolean costs one microtask and changes nothing about what it
+     * decides.
+     */
+    const enterAsync = async (stepArgs: any[]): Promise<any[]> =>
+        stepArgs.length > 0 ? assertDemandsAsync(target, prop, stepArgs, enabled) : stepArgs;
+
+    /**
+     * Runs the entry invariant, giving a `@rescue` a chance to repair the instance.
+     *
+     * This is the one entry stage a handler may observe. The instance can become invalid
+     * between the call and the first resume, or during a traversal that is retried, and
+     * the handler exists to put it back; a failure it does not repair is re-raised by the
+     * next attempt, so this cannot loop without end. The precondition is deliberately not
+     * part of this stage, because a rejected precondition has no body for a retry to
+     * resume and must never be reported to a handler as though one existed.
+     */
+    const enterRescuably = (): void => {
+        for (; ;) {
+            try {
+                assertInvariants(Class, target, enabled);
+
+                return;
+            } catch (error) {
+                prepareRetry(error);
+            }
+        }
+    };
+
+    /**
+     * Decides the call's precondition in the step that starts the traversal.
+     *
+     * The call returns the generator object, so the verdict belongs to the first step.
+     * It runs inside that step's rescuable scope, which is the one difference from the
+     * synchronous path: the instance can become invalid between the call and the first
+     * resume, or during a traversal that is retried, so a `@rescue` has to be able to
+     * repair it before the precondition is judged. A precondition the repair still does
+     * not satisfy fails outside the scope, because it is raised to the caller rather
+     * than through the retry loop: a rejected precondition has no body to resume, and a
+     * retry that violated it again would recurse without end.
+     *
+     * The entry flag is cleared only once a verdict has arrived. A rejected traversal
+     * has not started, so a later step must be subject to the same precondition rather
+     * than advancing the iterator the call created.
+     */
+    const enterDeferred = async (): Promise<void> => {
+        args = await assertDemandsAsync(target, prop, args, enabled);
+
+        needsEntry = false;
+    };
+
+    /**
      * Runs the exit contracts for a step that produced a value.
      *
      * A generator's `@ensures` describes the value the step yielded, so there is no
      * argument whose pre-state it could compare: `oldArgs` is empty, on the same
      * grounds as a getter's. The step's pre-state is already `old`.
+     *
+     * The invariant runs after the postcondition, because the step is finished at
+     * that point and the state it will be observed with is what the invariant
+     * describes.
      */
-    const exit = (value: any, old: Contracted | undefined) => {
-        if (hasEnsures) assertEnsures(target, old!, prop, [value], value, [], enabled);
+    const exit = (value: any, old: Contracted | undefined): unknown => {
+        const delivered = hasEnsures
+            ? assertEnsures(target, old!, prop, [value], value, [], enabled)
+            : value;
 
         assertInvariants(Class, target, enabled);
 
-        // A value was delivered, so the retry that recovered the traversal has
-        // been observed and the error it handled no longer needs reporting.
-        retriedError = undefined;
+        return delivered;
+    };
+
+    /**
+     * Runs the exit contracts for a step that produced a value, awaiting the
+     * postcondition.
+     *
+     * The caller reaches this function only when an arm declared `awaitPredicate`, so
+     * the postcondition is always awaited here and the invariant follows the
+     * settlement. That is the point: both checks belong to the moment the value becomes
+     * deliverable, and the invariant must observe the state the postcondition approved.
+     */
+    const exitAsync = async (value: any, old: Contracted | undefined): Promise<unknown> => {
+        const delivered = hasEnsures
+            ? await assertEnsuresAsync(target, old!, prop, [value], value, [], enabled)
+            : value;
+
+        assertInvariants(Class, target, enabled);
+
+        return delivered;
     };
 
     /**
@@ -990,6 +1099,32 @@ function runGeneratorLifecycle(
     };
 
     /**
+     * Refuses an inherited normalization that this generator's kind cannot honour.
+     *
+     * The decoration-time check cannot see this: a subclass may redeclare an inherited
+     * `async` method as a generator without declaring an arm of its own, so the arms in
+     * force were written for a boundary whose arguments are still replaceable. The call
+     * creates the generator object from the original arguments, and the arms then
+     * normalize a value that has nowhere to go while the declaration says it is in force.
+     *
+     * Read at the call as well as at the declaration, and again for a retry, because a
+     * retry rebuilds the iterator from the handler's arguments.
+     */
+    const assertReachableNormalization = () => {
+        // Both generator kinds create their iterator from the call's arguments, so the
+        // check is not limited to the synchronous one.
+        const groups = (Class[Symbol.metadata]?.demands?.[prop] ?? []) as readonly DemandsGroup[];
+
+        assertAwaitableNormalization(
+            '@demands',
+            true,
+            groups.some(group => group.arms.some(isAwaitableArm)),
+            groups.some(group => group.arms.some(entry => entry.options?.normalize)),
+            `${classNameOf(Class)}.${String(prop)}`,
+        );
+    };
+
+    /**
      * Rebuilds the traversal after a `@rescue` retried.
      *
      * A generator that has already been consumed cannot be resumed from the
@@ -999,6 +1134,7 @@ function runGeneratorLifecycle(
     const prepareRetry = (error: unknown) => {
         args = attemptRescue(Class, target, prop, error, retries, args, enabled);
         retries++;
+        assertReachableNormalization();
         iterator = invoke(args);
         needsEntry = true;
         retriedError = error;
@@ -1028,6 +1164,10 @@ function runGeneratorLifecycle(
 
                 exit(result.value, old);
 
+                // A value was delivered, so the retry that recovered the traversal has
+                // been observed and the error it handled no longer needs reporting.
+                retriedError = undefined;
+
                 return result;
             } catch (error) {
                 prepareRetry(error);
@@ -1036,29 +1176,103 @@ function runGeneratorLifecycle(
     };
 
     /**
-     * Drives one step of an asynchronous generator, awaiting its segment.
+     * Runs one step's segment and its exit checks, awaiting each when an arm asked.
+     *
+     * A step has two optional suspensions and one mandatory one. The segment's own
+     * `advance` is always awaited, because a value that has not arrived has nothing to
+     * describe. The entry and exit checks are awaited only when an arm declared
+     * `awaitPredicate`, so a traversal that declared nothing runs the synchronous
+     * helpers and pays exactly what the synchronous driver pays.
+     *
+     * The retry marker is cleared here rather than in the driver, because it belongs to
+     * the observation of a delivered value: a step that reports completion produced
+     * nothing for the caller, so the error the retry recovered from still applies.
      */
-    const driveAsync = async (advance: (iterator: any, stepArgs: any[]) => Promise<any>, stepArgs: any[]): Promise<any> => {
+    const stepAsync = async (
+        advance: (iterator: any, stepArgs: any[]) => Promise<any>,
+        stepArgs: any[],
+    ): Promise<any> => {
+        stepArgs = awaitDemands ? await enterAsync(stepArgs) : enter(stepArgs);
+
+        // `old` describes the state the segment is about to change, so it is taken
+        // before the body advances.
+        const old = needsSnapshot(es) ? populateOld(target, enabled) : undefined,
+            result = await advance(iterator, stepArgs);
+
+        // A completed traversal delivers no value, so its completion check belongs to
+        // the segment's own turn: a caller-queued microtask must not be able to repair
+        // the state before this sees it. A failed completion is inside the caller's
+        // rescuable scope, where the retry loop continues from `@invariant`.
+        if (result.done) {
+            reportRetried();
+
+            return result;
+        }
+
+        const delivered = awaitEnsures
+            ? await exitAsync(result.value, old)
+            : exit(result.value, old);
+
+        // A value was delivered, so the retry that recovered the traversal has been
+        // observed and the error it handled no longer needs reporting.
+        retriedError = undefined;
+
+        return { value: delivered, done: false };
+    };
+
+    /**
+     * Answers one step request, retrying until a step delivers a value.
+     *
+     * The call's precondition and the entry invariant are decided in that order,
+     * before the step's other contracts. Both are rescuable, which is what lets a
+     * handler repair an instance that became invalid between the call and the first
+     * resume, or during a traversal that is being retried; a precondition the repair
+     * still does not satisfy then fails as the rejection a caller observes, with no
+     * body for a retry to resume.
+     *
+     * A retry rebuilds the iterator and asks for an entry, so the replacement traversal
+     * is checked like the first one.
+     */
+    const runStep = async (advance: (iterator: any, stepArgs: any[]) => Promise<any>, stepArgs: any[]): Promise<any> => {
         for (; ;) {
+            enterRescuably();
+
+            if (needsEntry && awaitDemands) await enterDeferred();
+
             try {
-                stepArgs = enter(stepArgs);
-
-                const old = needsSnapshot(es) ? populateOld(target, enabled) : undefined,
-                    result = await advance(iterator, stepArgs);
-
-                if (result.done) {
-                    reportRetried();
-
-                    return result;
-                }
-
-                exit(result.value, old);
-
-                return result;
+                return await stepAsync(advance, stepArgs);
             } catch (error) {
                 prepareRetry(error);
             }
         }
+    };
+
+    /**
+     * Drives one step of an asynchronous generator.
+     *
+     * Requests are answered one at a time. The entry checks, the segment and the
+     * postcondition can each suspend, so two overlapping calls would otherwise
+     * interleave their checks and be answered out of order — which the native iterator
+     * never does, because a promise-returning `next()` still advances it synchronously.
+     *
+     * The serialized chain carries the request order, so a caller that issues `next()` and then
+     * `return()` receives the two answers in that order whatever the checks wait on.
+     * A rejected request does not poison the ones behind it, which is what keeps the
+     * iterator usable after a contract failure.
+     */
+    const driveAsync = (advance: (iterator: any, stepArgs: any[]) => Promise<any>, stepArgs: any[]): Promise<any> => {
+        const run = () => runStep(advance, stepArgs),
+            // An idle traversal starts the request now rather than in a microtask, so the
+            // entry checks observe the state the caller left behind. Deferring even the
+            // first request would let a caller-queued microtask run first and repair state
+            // the step has not been checked against yet.
+            settled = inFlight === undefined ? run() : inFlight.then(run),
+            tail = settled.then(() => undefined, () => undefined);
+
+        inFlight = tail;
+        tail.then(() => { if (inFlight === tail) inFlight = undefined; });
+
+        return settled;
     };
 
     // The call's entry contracts run when the feature is called, matching the
@@ -1069,14 +1283,28 @@ function runGeneratorLifecycle(
     // `@demands` stays outside, for the reason given in the synchronous lifecycle: a
     // rejected precondition has no traversal to resume, and a retry that violated it
     // again would recurse without end.
+    //
+    // An async generator whose precondition is awaited is the exception, and it is
+    // the one the *shape* of the call forces: the call returns the generator object,
+    // which cannot also be a promise for a verdict. The precondition is therefore
+    // decided by the first step, before its body starts, and a rejection there is
+    // what the caller observes. It is outside the rescuable scope for the same reason
+    // as the synchronous case.
     const entry = { args, retries };
 
     enterWithRepair(Class, target, prop, entry, enabled);
     args = entry.args;
     retries = entry.retries;
 
-    args = assertDemands(target, prop, args, enabled);
-    needsEntry = false;
+    // `needsEntry` is left set by the deferred path, so the first step decides the
+    // call's precondition through `enterDeferred` and no step can advance the body
+    // before a verdict has settled.
+    if (!awaitDemands) {
+        args = assertDemands(target, prop, args, enabled);
+        needsEntry = false;
+    }
+
+    assertReachableNormalization();
     iterator = invoke(args);
 
     const wrapper: any = {};

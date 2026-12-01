@@ -1,9 +1,11 @@
 import { violationFailure } from './assert.mjs';
 import { contractsEnabled, Contracted } from "./Contracted.mjs";
 import { classNameOf } from './name.mjs';
+import { featureKindOf } from './feature-kind.mjs';
 import { assertAwaitableFeature, assertFeatureContractTarget } from './decorator.mjs';
 import {
-    alreadyReported, failureLog, isAwaitableArm, assertAwaitableArm, assertNormalizable, assertViolationFactory,
+    alreadyReported, failureLog, isAwaitableArm, assertAwaitableArm, assertAwaitableNormalization,
+    assertNormalizable, assertViolationFactory,
     assertUniqueArmName,
     describeArm, evaluateArm, evaluateArmAsync, inheritedArms, reportWeakeningArm, selectViolationFactory,
     type Admissibility, type ArmFailures, type ArmOptions, type ArmSubjects, type FailureLog,
@@ -308,6 +310,21 @@ export const demands: DemandsDecorator = (arm, options) => (feature, ctx) => {
             + 'at most one arm per class may normalize the arguments, because they would disagree about what '
             + 'the body receives.',
         );
+
+    // A generator's arguments are fixed when the generator object is created, so an
+    // awaited verdict settles after the body has been given its inputs. Both options
+    // would then be declared and only one honoured, so the pair is refused for that
+    // kind. The merged groups are what this answers about, because a class may declare
+    // one option where an ancestor declared the other and neither decorator sees both.
+    const kind = featureKindOf(feature as (...args: any[]) => unknown);
+
+    assertAwaitableNormalization(
+        '@demands',
+        kind === 'generator' || kind === 'async-generator',
+        groups.some(entry => entry.arms.some(isAwaitableArm)),
+        groups.some(entry => entry.arms.some(registered => registered.options?.normalize)),
+        String(ctx.name),
+    );
 
     ctx.metadata.demands = {
         ...(ctx.metadata?.demands ?? {}),

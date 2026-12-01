@@ -997,11 +997,31 @@ Awaiting a predicate decides only *when* the verdict arrives, not what it means:
 - Only a resolved `true` permits the call. A resolved non-boolean is refused, exactly as a synchronous non-boolean is.
 - A predicate that throws or rejects is a **failed arm**, not an abort. Within one class it fails that class's conjunction; across classes a sibling class's conjunction may still permit the call, and the rejection is raised only if every class conjunction fails. `@ensures` is AND-composed, so every arm is still evaluated and the rejection is reported with the others.
 
-The option is refused where nothing could await it: a getter or setter (read or assigned synchronously), a generator or async generator (one boundary per step — awaiting one would make every `next()` asynchronous), `@invariant` (evaluated on every accessor access), and a schema arm (`validate` is synchronous). Each refusal happens where the declaration is written, naming the reason.
+The option is refused where nothing could await it: a getter or setter (read or assigned synchronously), a sync generator (whose `next()` returns `{ value, done }` with nothing to await), `@invariant` (evaluated on every accessor access), and a schema arm (`validate` is synchronous). Each refusal happens where the declaration is written, naming the reason.
 
 The exit checks keep their place. When no arm asked to be awaited, `@ensures` and the exit `@invariant` run in the tick the body settles in, so a caller that resumes cannot observe state the invariant has not approved. Only a declaring arm adds a suspension, and the exit `@invariant` runs as soon as that suspension settles.
 
 An awaited `@demands` keeps the instance reachable across one more await boundary, so a concurrent caller can observe it between the check and the body. That window is the same one a hand-written guard that reads a database already has; it is not hidden here.
+
+#### An async generator
+
+An async generator's `next()` returns a promise, so the same option is available on its arms. A postcondition is awaited in the step that delivers the value, and a precondition is awaited in the first step, because the call returns the generator object and cannot also be a promise for a verdict:
+
+```typescript
+class Stream extends Contracted {
+    protected _participant = false;
+
+    @demands(async ({ self }) => self._participant, { awaitPredicate: true })
+    @ensures(async () => true, { awaitPredicate: true })
+    async *payments(): AsyncGenerator<number> {
+        yield 1;
+    }
+}
+```
+
+The call returns the async iterator, so `for await` works unchanged, and a rejected precondition reaches the caller as a rejected `next()` rather than as a throw at the call. It stays outside a `@rescue` scope, exactly as a rejected precondition on an `async` method does, because there is no body for a retry to resume.
+
+A sync generator refuses the option: its `next()` returns `{ value, done }`, so awaiting a verdict there would change the protocol rather than only the timing. On a generator kind the option is also refused alongside `normalize`, because the generator object is created from the arguments the call received and an awaited verdict would settle after the body had been given its inputs.
 
 ### Generators
 
@@ -1013,6 +1033,17 @@ next()  -> @invariant                entry of the step
 segment -> body up to the next yield
 next()  -> @ensures, @invariant      the yielded value and the new state are Q
 ```
+
+An async generator whose arms declare `awaitPredicate` moves the two verdicts to the step boundaries, which are already promises:
+
+```text
+call    -> @invariant                   P is decided by the first step
+next()  -> await @demands, @invariant   the call arguments are P
+segment -> body up to the next yield
+next()  -> await @ensures, @invariant   the yielded value and the new state are Q
+```
+
+The call returns the generator object either way, so `for await` is unaffected; only the step that would start the body waits for the verdict. A precondition that rejects leaves the traversal unstarted, so every later step meets it again rather than advancing the iterator the call created.
 
 This is the same sandwich shown above, applied once per step. A yield is the observable delivery of a traversal, which is what `@ensures` describes, so every yielded value must satisfy it:
 
