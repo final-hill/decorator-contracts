@@ -12,11 +12,26 @@ import type { StandardSchemaV1 } from './standard-schema.mjs';
  * not proceed rather than an abort of the composition, so a typed error cannot be
  * raised from inside one. A factory runs where the decision is already made.
  *
+ * The thrown values are passed alongside the violation, in the order
+ * `violation.thrownIndices` reports. That record describes each thrown value as a
+ * string, which is what keeps it serialisable, so a handler that must answer
+ * differently for a `NotFoundException` and a `MismatchException` reads the values
+ * themselves. They are a transient argument of a call that has already decided the
+ * failure, so holding them here retains nothing and leaves the record as plain data.
+ *
+ * The argument is `thrownValues` rather than `thrown`, because
+ * `violation.thrown` is the parallel array of descriptions. One name for both
+ * would let a handler written against the record's strings be moved to the values
+ * without the type change being visible at the call site.
+ *
  * The return value must be an object. The violation and the `AssertionError` that
  * describes every unsatisfied arm are attached to it, so an error that could carry
  * neither would silently lose the contract details.
  */
-export type ViolationFactory = (violation: ContractViolation) => object;
+export type ViolationFactory = (
+    violation: ContractViolation,
+    thrownValues: readonly unknown[],
+) => object;
 
 /**
  * The result of checking a subject against one contract arm.
@@ -76,6 +91,17 @@ export interface ArmOptions {
      * machine-readable part of a failure: an error boundary or a metadata-driven
      * test needs `failedIndices`, `thrownIndices`, and the schema `issues`, and a
      * bare constructor would discard them.
+     *
+     * Receives the values the failing arms threw as a second argument, in the order
+     * `thrownIndices` reports. The record describes a thrown value as a string so it
+     * stays serialisable, which cannot say *which* refusal a predicate chose when one
+     * arm throws one of several; the values can. An arm that returned a verdict
+     * contributes nothing, so the array is empty when no arm threw, and both
+     * arguments are supplied on every call.
+     *
+     * The second argument is `thrownValues`, and `violation.thrown` holds the
+     * descriptions. They are aligned with the same indices and differ only in type,
+     * so one name for both would make the difference invisible at the read.
      *
      * Scope is **per contract, not per arm.** When several arms declare a factory,
      * the one belonging to the **first arm evaluated** decides, matching the rule
@@ -220,10 +246,10 @@ export const assertNormalizable = (arm: unknown, contract: string, options: ArmO
  * Rejects `normalize` on a contract that has nothing to replace.
  *
  * `@invariant` describes the instance, and an invariant predicate or schema answers
- * a question about it; neither produces a value the runtime could substitute. The
- * option was previously accepted here and silently ignored, which reads as a
- * declared intention that is not in force. Rejecting it where it is written keeps
- * the declaration and the behaviour in agreement.
+ * a question about it; neither produces a value the runtime could substitute. A
+ * declaration that is accepted and then ignored reads as an intention that is not
+ * in force, so it is refused where it is written and the declaration and the
+ * behaviour stay in agreement.
  */
 export const assertNotNormalizable = (contract: string, options: ArmOptions | undefined): void => {
     if (!options?.normalize) return;

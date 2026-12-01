@@ -383,6 +383,14 @@ const annotate = (
  * which contract failed: the factory is the caller's own choice of error type, and
  * the only thing this library adds to what it returns is the record it was given.
  *
+ * The thrown values are passed in the order `thrownIndices` reports, which is the
+ * order the caller has already been told about, so a handler can walk the two
+ * together. They are the values themselves rather than the record's descriptions,
+ * because a handler that must answer with a different error type per refusal needs
+ * the type, and the descriptions exist to keep the record serialisable. The
+ * parameter is `thrownValues` rather than `thrown` so that it cannot be mistaken
+ * for `violation.thrown`, the parallel array of strings.
+ *
  * A returned primitive has nowhere to hold either attachment, so it is refused here
  * rather than silently degrading the report — the caller would otherwise receive a
  * value they cannot inspect. Anything `typeof` calls an object is accepted, so an
@@ -392,14 +400,16 @@ const annotate = (
  *
  * @param label - The contract, feature, and class, for the diagnostic.
  * @param error - The `AssertionError` describing every unsatisfied arm.
+ * @param thrownValues - The values the failing arms threw, in evaluation order.
  */
 const factoryFailure = (
     label: string,
     violation: ContractViolation,
     error: AssertionError,
     factory: ViolationFactory,
+    thrownValues: readonly unknown[],
 ): unknown => {
-    const raised = factory(violation);
+    const raised = factory(violation, thrownValues);
 
     if (typeof raised !== 'object' || raised === null)
         throw new TypeError(
@@ -438,8 +448,9 @@ const factoryFailure = (
  *
  * A declared {@link ViolationFactory} supersedes both rules, because it is the
  * caller's explicit choice of error type and it receives the violation — including
- * `thrownIndices` — so nothing is lost by preferring it. It runs only here, after
- * every arm has been evaluated, which is the one point where the failure is final.
+ * `thrownIndices` — along with the values those indices name, so nothing is lost by
+ * preferring it. It runs only here, after every arm has been evaluated, which is the
+ * one point where the failure is final.
  *
  * @param factory - The contract's declared factory, if any arm declared one.
  * @param names - The name each failing arm was declared with, aligned with the
@@ -469,6 +480,7 @@ export function violationFailure(
         return factoryFailure(
             `${contract} onViolation for ${feature === undefined ? className : `${className}.${feature}`}`,
             violation, error, factory,
+            failures.thrown.map(entry => entry.value),
         );
 
     if (failures.thrown.length === 0) return error;

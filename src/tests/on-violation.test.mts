@@ -589,6 +589,247 @@ describe('`@invariant` refuses a factory', () => {
     });
 });
 
+describe('The factory is handed the values the arms threw', () => {
+    /*
+     * The record describes each thrown value as a string, which is what keeps it
+     * serialisable. A description cannot say which refusal a predicate chose when
+     * one arm throws one of several, because the class is what told them apart and
+     * `"Error: <msg>"` drops it. The values themselves are the second argument.
+     */
+    class NotFound extends Error { }
+    class Mismatch extends Error { }
+
+    const captureThrown = (build: () => Contracted): readonly unknown[] | undefined => {
+        let received: readonly unknown[] | undefined;
+
+        class Foo extends Contracted {
+            @demands(() => { throw build(); }, {
+                onViolation: (_violation, thrownValues) => { received = thrownValues; return new PermissionDenied('denied'); },
+            })
+            method(): void { }
+        }
+
+        capture(() => (Foo.new() as any).method());
+
+        return received;
+    };
+
+    test('the value itself is passed, so the handler can branch on its class', () => {
+        const notFound = new NotFound('absent');
+
+        nodeAssert.deepStrictEqual(captureThrown(() => notFound), [notFound]);
+        nodeAssert.strictEqual((captureThrown(() => notFound)?.[0] as Error).constructor, NotFound);
+    });
+
+    test('the values are aligned with `thrownIndices`, in evaluation order', () => {
+        const absent = new NotFound('absent'),
+            removed = new Mismatch('removed');
+
+        let received: readonly unknown[] | undefined;
+
+        class Foo extends Contracted {
+            // Decorators evaluate bottom-up, so the `Mismatch` arm runs first.
+            @demands(() => { throw absent; })
+            @demands(() => { throw removed; }, {
+                onViolation: (_violation, thrownValues) => { received = thrownValues; return new PermissionDenied('denied'); },
+            })
+            method(): void { }
+        }
+
+        capture(() => (Foo.new() as any).method());
+
+        nodeAssert.deepStrictEqual(received, [removed, absent]);
+    });
+
+    test('an arm that returned a verdict contributes nothing to the array', () => {
+        let received: readonly unknown[] | undefined;
+
+        class Foo extends Contracted {
+            @demands(() => false)
+            @demands(() => { throw new NotFound('absent'); }, {
+                onViolation: (_violation, thrownValues) => { received = thrownValues; return new PermissionDenied('denied'); },
+            })
+            method(): void { }
+        }
+
+        capture(() => (Foo.new() as any).method());
+
+        nodeAssert.strictEqual(received?.length, 1);
+        nodeAssert.strictEqual((received?.[0] as Error).constructor, NotFound);
+    });
+
+    test('the array is empty when no arm threw', () => {
+        let received: readonly unknown[] | undefined;
+
+        class Foo extends Contracted {
+            @demands(() => false, {
+                onViolation: (_violation, thrownValues) => { received = thrownValues; return new PermissionDenied('denied'); },
+            })
+            method(): void { }
+        }
+
+        capture(() => (Foo.new() as any).method());
+
+        nodeAssert.deepStrictEqual(received, []);
+    });
+
+    test('a thrown primitive is passed as the primitive', () => {
+        let received: readonly unknown[] | undefined;
+
+        class Foo extends Contracted {
+            @demands(() => { throw 'plain'; }, {
+                onViolation: (_violation, thrownValues) => { received = thrownValues; return new PermissionDenied('denied'); },
+            })
+            method(): void { }
+        }
+
+        capture(() => (Foo.new() as any).method());
+
+        nodeAssert.deepStrictEqual(received, ['plain']);
+    });
+
+    test('a factory that declares one parameter is called with both arguments', () => {
+        let arity = -1;
+
+        class Foo extends Contracted {
+            @demands(() => false, {
+                onViolation: function (_violation) { arity = arguments.length; return new PermissionDenied('denied'); },
+            })
+            method(): void { }
+        }
+
+        capture(() => (Foo.new() as any).method());
+
+        nodeAssert.strictEqual(arity, 2);
+    });
+
+    test('the record holds descriptions rather than the values', () => {
+        let received: ContractViolation | undefined;
+
+        class Foo extends Contracted {
+            @demands(() => { throw new NotFound('absent'); }, {
+                onViolation: violation => { received = violation; return new PermissionDenied('denied'); },
+            })
+            method(): void { }
+        }
+
+        capture(() => (Foo.new() as any).method());
+
+        // The values are the argument, so the record can stay plain data: it
+        // serialises and never keeps the consumer's error alive.
+        nodeAssert.deepStrictEqual(received?.thrown, ['Error: absent']);
+        nodeAssert.doesNotThrow(() => JSON.stringify(received));
+    });
+
+    test('`@ensures` passes the values on the same terms', () => {
+        let received: readonly unknown[] | undefined,
+            value: Error | undefined;
+
+        class Foo extends Contracted {
+            @ensures(() => { value = new Mismatch('wrong result'); throw value; }, {
+                onViolation: (_violation, thrownValues) => { received = thrownValues; return new PermissionDenied('denied'); },
+            })
+            method(): void { }
+        }
+
+        const error = capture(() => (Foo.new() as any).method());
+
+        nodeAssert.strictEqual(error instanceof PermissionDenied, true);
+        nodeAssert.deepStrictEqual(received, [value]);
+    });
+
+    test('an awaited predicate passes its values on the same terms', async () => {
+        /*
+         * An `async` predicate is the shape the second argument exists for: one
+         * read that refuses in several ways. The awaited path settles each arm
+         * through a promise, so the array must still be this call's refusals.
+         */
+        let received: readonly unknown[] | undefined;
+
+        class Foo extends Contracted {
+            @demands(async () => { throw new Mismatch('wrong result'); }, {
+                awaitPredicate: true,
+                onViolation: (_violation, thrownValues) => { received = thrownValues; return new PermissionDenied('denied'); },
+            })
+            async method(): Promise<void> { }
+        }
+
+        const error = await (Foo.new() as any).method().then(
+            () => nodeAssert.fail('expected the call to reject'),
+            (caught: unknown) => caught,
+        ) as any;
+
+        nodeAssert.strictEqual(error instanceof PermissionDenied, true);
+        nodeAssert.strictEqual((received?.[0] as Error).constructor, Mismatch);
+    });
+
+    test('interleaved awaited calls each see their own refusals', async () => {
+        /*
+         * The values must belong to the invocation that failed. A shared
+         * accumulator would be overwritten by whichever call settled last, which
+         * is the defect the second argument exists to remove: a predicate that
+         * stashes its refusal in a closure has no way to tell two in-flight calls
+         * apart.
+         */
+        const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+        class Interleaved extends Contracted {
+            // Evaluated second, and slowest: the passing arm settles after the
+            // failing one, so the two calls are in flight together.
+            @demands(async () => { await delay(40); return true; }, { awaitPredicate: true })
+            @demands(async ({ args: [which] }: any) => {
+                if (which === 'absent') throw new NotFound('absent');
+
+                await delay(10);
+                throw new Mismatch('removed');
+            }, {
+                awaitPredicate: true,
+                onViolation: (_violation, thrownValues) => {
+                    for (const refusal of thrownValues) {
+                        if (refusal instanceof NotFound) return new PermissionDenied('absent');
+                        if (refusal instanceof Mismatch) return new PermissionDenied('removed');
+                    }
+
+                    return new PermissionDenied('none');
+                },
+            })
+            async method(_which: string): Promise<void> { }
+        }
+
+        const instance = Interleaved.new() as any,
+            settled = await Promise.allSettled([instance.method('absent'), instance.method('removed')]);
+
+        nodeAssert.deepStrictEqual(
+            settled.map(outcome => outcome.status === 'rejected' ? (outcome.reason as Error).message : 'ran'),
+            ['absent', 'removed'],
+        );
+    });
+
+    test('a `@rescue` retry hands the factory that attempt\'s values, not an accumulation', () => {
+        /*
+         * `@ensures` is used rather than `@demands`: a retry resumes the body, and a
+         * failed precondition has no body to resume. Each failed attempt is a
+         * separate evaluation, so the array must describe that attempt alone.
+         */
+        const attempts: unknown[][] = [],
+            refusals = [new NotFound('first'), new Mismatch('second')];
+
+        let attempt = 0;
+
+        class Foo extends Contracted {
+            @rescue(({ retry }: RescueSubject<Foo>) => { if (attempt < refusals.length) retry(); })
+            @ensures(() => { throw refusals[attempt++]; }, {
+                onViolation: (_violation, thrownValues) => { attempts.push([...thrownValues]); return new PermissionDenied('denied'); },
+            })
+            method(): void { }
+        }
+
+        capture(() => (Foo.new() as any).method());
+
+        nodeAssert.deepStrictEqual(attempts, [[refusals[0]], [refusals[1]]]);
+    });
+});
+
 describe('`checkedMode` disables the factory along with the contract', () => {
     test('no factory runs when checking is off', () => {
         let called = false;

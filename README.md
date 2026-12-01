@@ -529,17 +529,50 @@ class Account extends Contracted {
 }
 ```
 
-The factory receives the full `ContractViolation`, which is the only machine-readable part of a failure. That is why the option takes a factory rather than a bare error constructor: an error boundary or a metadata-driven test needs `failedIndices`, `thrownIndices`, and the schema `issues`, and a constructor called without the violation would discard them.
+The factory receives the full `ContractViolation`, which is the machine-readable record of a failure. That is why the option takes a factory rather than a bare error constructor: an error boundary or a metadata-driven test needs `failedIndices`, `thrownIndices`, and the schema `issues`, and a constructor called without the violation would discard them.
+The factory's second argument, `thrownValues`, holds the values the arms threw, in the order `thrownIndices` reports. The record only describes a thrown value as a string — `"Error: <msg>"` — which cannot tell a `NotFoundException` from a `MismatchException`; the values can:
+
+```typescript
+import { Contracted, demands, type DemandsSubject } from '@final-hill/decorator-contracts';
+
+class NotFoundException extends Error { }
+class MismatchException extends Error { }
+class InvalidWorkflowStateException extends Error { }
+
+class Sessions extends Contracted {
+    _state = 'open';
+
+    @demands(({ self }: DemandsSubject<Sessions>) => {
+        if (self._state === 'absent') throw new NotFoundException('no such session');
+        if (self._state === 'removed') throw new MismatchException('session removed');
+
+        return self._state !== 'closed';
+    }, {
+        onViolation: (_violation, thrownValues) => {
+            for (const refusal of thrownValues) {
+                if (refusal instanceof NotFoundException) return refusal;
+                if (refusal instanceof MismatchException) return refusal;
+            }
+
+            // No arm threw, so the refusal was a verdict.
+            return new InvalidWorkflowStateException('not workable');
+        },
+    })
+    work(_id: string): string { return 'ran'; }
+}
+```
+
+Use it when one arm can refuse in several ways. An arm that returned `false` contributes nothing, so the array is empty when no arm threw — test `thrownValues.length` rather than `violation.thrownIndices`, which is absent in that case. When the arms already tell the outcomes apart — one arm per outcome, named with `name` — `thrownIndices` is enough and the second argument is unused.
 
 The returned error carries the violation as `violation` and the `AssertionError` naming every unsatisfied arm as `cause`, both non-enumerable. A factory may supply its own `violation` and `cause`; those are kept, so an error that records what actually went wrong underneath keeps its record. The factory must return an object, since a primitive has nowhere to hold either field — that is reported as a `TypeError` naming the contract and feature, with the contract failure as its `cause`.
 
 **Precedence across arms.** Scope is per contract, not per arm: there is no case where two arms of one contract need different error types, and per-arm would make precedence meaningless. When several arms declare a factory, the one belonging to the **first arm evaluated** decides — the same rule that makes the first passing arm decide a normalized value. Arms evaluate in the contract's composition order, so a decorator written last in source is evaluated first, and inherited arms come before a subclass's own. An arm that declares no factory defers to the next.
 
-**When an arm also throws.** The factory still decides. A declared factory is the caller's explicit choice of error type, and it is given `thrownIndices` and `thrown`, so preferring it loses nothing.
+**When an arm also throws.** The factory still decides. A declared factory is the caller's explicit choice of error type, and it is given `thrownIndices`, `thrown`, and the values themselves, so preferring it loses nothing. Without a factory, a thrown value is raised in place of the `AssertionError` when every arm failed, so a `false` arm and a throwing arm report different error classes; the factory is what collapses them onto one type.
 
-**`@ensures` vs `@invariant`.** `@ensures` accepts the option on the same terms, with one difference at the boundary: when the body also leaves the instance invariant-invalid, the invariant failure is what the caller receives and the factory's error travels as its `cause`, because a broken instance is the state that has to surface. `@invariant` **refuses the option at decoration time**, because an invariant failure is what tells the lifecycle that the instance is in a state a `@rescue` handler must repair: the check is recognised by being an `AssertionError` whose `violation.contract` is `'@invariant'`. An error built by a factory is neither, so the repair protocol would not see it. Use a `@rescue` handler instead — it observes a failure a feature raised and can raise a typed error of its own.
+**`@ensures` vs `@invariant`.** `@ensures` accepts the option on the same terms, with one difference: when the body also leaves the instance invalid, the invariant failure is what the caller receives and the factory's error travels as its `cause`, because a broken instance is the state that has to surface. `@invariant` **refuses the option at decoration time**, because an invariant failure is what a `@rescue` handler must be able to recognise in order to repair the instance. Use a `@rescue` handler there instead — it observes a failure a feature raised and can raise a typed error of its own.
 
-That route covers the entry and exit checks only. The invariant `Contracted.new()` evaluates before it proxies the instance is outside every handler, so a class whose initial state violates an invariant reports an untyped `AssertionError`.
+That route covers the entry and exit checks only. The invariant checked at `Contracted.new()` is outside every handler, so a class whose initial state violates an invariant reports an untyped `AssertionError`.
 
 `checkedMode` disables the factory along with the contract, since a contract that does not run cannot fail.
 
